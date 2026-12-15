@@ -6,6 +6,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-15
+
+Released as `v0.3.0`.
+
 ### Removed
 
 - **Breaking:** `SQLStore.Upgrade`, and the upgrade statements in `Schema`. `Schema` creates the current table and indexes; until 1.0 there are no upgrade paths between versions, so recreate tables made by an earlier version.
