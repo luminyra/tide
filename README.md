@@ -567,24 +567,6 @@ indexes are named after it.
   suits tests and single-node programs.
 - **MySQL** is not supported yet.
 
-### Upgrade from v0.1
-
-v0.2 adds the `labels` column (`'[]'` for existing rows) and the
-`_owner` and `_labels` indexes. Existing rows need no other change.
-
-1. **PostgreSQL:** apply `store.Schema()` again **before starting the new
-   binary**. It now ends with `store.Upgrade()`: `ALTER TABLE ... ADD
-   COLUMN IF NOT EXISTS labels JSONB NOT NULL DEFAULT '[]'` and `CREATE
-   INDEX IF NOT EXISTS` for the new indexes. Adding a column with a constant
-   default does not rewrite the table. All of it is safe to run again.
-   With migration files, add the statements of `store.Upgrade()`.
-2. **SQLite:** run `store.Upgrade()` once, then `store.Schema()`. SQLite
-   has no `ADD COLUMN IF NOT EXISTS`, so `Upgrade` fails on a table that
-   already has the column; a fresh database needs only `Schema()`.
-3. Roll out the new binaries. A v0.1 binary still works on the upgraded
-   table (it does not read `labels`), so old and new replicas can overlap
-   during the rollout, but processes a v0.1 binary starts carry no labels.
-
 `NewMemoryStore` keeps processes in memory and runs transactions one at a
 time. Read the messages it stages with `Messages`. It suits tests.
 
@@ -607,7 +589,7 @@ observer panics. tide does not import OpenTelemetry.
 | --- | --- |
 | Define a kind | `Spec`, `Event`, `State`, `Trigger` (`Signal`, `Deadline`, `LeaseExpiry`), `Entry` |
 | Set up | `New`, `Config`, `Register`, `MustRegister` |
-| Store | `NewSQLStore`, `SQLConfig`, `SQLStore.Schema`, `SQLStore.Upgrade`, `Outbox`, `NewMemoryStore` |
+| Store | `NewSQLStore`, `SQLConfig`, `SQLStore.Schema`, `Outbox`, `NewMemoryStore` |
 | Start and query | `Kind.Start`, `Kind.Get`, `Kind.ByKey`, `Kind.List`, `Query`, `Page` |
 | Signal | `Kind.Fire`, `Kind.Cancel`, `Change` |
 | Execute | `Kind.Claim`, `Kind.ClaimNext`, `Kind.ClaimWith`, `Kind.ClaimNextWith`, `Claim`, `Filter`, `Kind.Heartbeat`, `Kind.Report`, `Kind.Transfer`, `Lease`, `Report` |
@@ -629,8 +611,7 @@ the same suite there, plus these tests:
 
 - crash points around a real dove/outbox relay;
 - two engines racing a sweeper against decisions;
-- a schema-qualified table;
-- the upgrade of a v0.1 table (on SQLite too).
+- a schema-qualified table.
 
 ## Versioning
 

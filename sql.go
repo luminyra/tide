@@ -99,10 +99,6 @@ func identifier(s string) bool {
 
 // Schema returns the statements that create the table and its indexes, if
 // they do not exist. Run them one at a time, or put them in a migration.
-//
-// On PostgreSQL the statements also upgrade a table created by an earlier
-// version, so apply them before starting a new version. SQLite has no
-// ADD COLUMN IF NOT EXISTS: upgrade a SQLite table with [SQLStore.Upgrade].
 func (s *SQLStore) Schema() []string {
 	text, bigint, json, ts := "TEXT", "BIGINT", "JSONB", "TIMESTAMPTZ"
 	if !s.postgres {
@@ -139,35 +135,12 @@ func (s *SQLStore) Schema() []string {
 		`CREATE INDEX IF NOT EXISTS ` + i + `_subject ON ` + t + ` (kind, subject, id) WHERE subject <> ''`,
 		`CREATE INDEX IF NOT EXISTS ` + i + `_deadline ON ` + t + ` (deadline) WHERE ended_at IS NULL AND deadline IS NOT NULL`,
 		`CREATE INDEX IF NOT EXISTS ` + i + `_lease ON ` + t + ` (lease_expires) WHERE ended_at IS NULL AND lease_expires IS NOT NULL`,
+		`CREATE INDEX IF NOT EXISTS ` + i + `_owner ON ` + t + ` (kind, lease_owner, id) WHERE lease_owner <> ''`,
 	}
 	if s.postgres {
-		stmts = append(stmts, s.Upgrade()...)
-	} else {
-		stmts = append(stmts, s.ownerIndex())
+		stmts = append(stmts, `CREATE INDEX IF NOT EXISTS `+i+`_labels ON `+t+` USING GIN (labels jsonb_path_ops) WHERE ended_at IS NULL`)
 	}
 	return stmts
-}
-
-// Upgrade returns the statements that bring a table created by tide v0.1
-// up to this version: the labels column and the indexes for listing by
-// lease owner and claiming by label. On PostgreSQL they are part of Schema
-// and safe to run again. On SQLite run them once, before Schema.
-func (s *SQLStore) Upgrade() []string {
-	if !s.postgres {
-		return []string{
-			`ALTER TABLE ` + s.table + ` ADD COLUMN labels TEXT NOT NULL DEFAULT '[]'`,
-			s.ownerIndex(),
-		}
-	}
-	return []string{
-		`ALTER TABLE ` + s.table + ` ADD COLUMN IF NOT EXISTS labels JSONB NOT NULL DEFAULT '[]'`,
-		s.ownerIndex(),
-		`CREATE INDEX IF NOT EXISTS ` + s.index + `_labels ON ` + s.table + ` USING GIN (labels jsonb_path_ops) WHERE ended_at IS NULL`,
-	}
-}
-
-func (s *SQLStore) ownerIndex() string {
-	return `CREATE INDEX IF NOT EXISTS ` + s.index + `_owner ON ` + s.table + ` (kind, lease_owner, id) WHERE lease_owner <> ''`
 }
 
 // rebind turns ? placeholders into $n on PostgreSQL. tide's statements hold
