@@ -1,0 +1,13 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*', '*/v*']
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    # Install the tagged module through the public proxy, as a user would.
+    uses: luminyra/.github/.github/workflows/release.yml@main
