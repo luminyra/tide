@@ -7,7 +7,9 @@
 //
 // A [Spec] lists a kind's states and the [Event]s allowed between them;
 // [Register] validates it and returns a [Kind] whose methods start
-// processes, fire signals, claim leases and query. [Engine.Sweep] fires
+// processes, fire signals, claim leases and query. [Kind.ClaimNextWith]
+// claims the next process that a [Filter] admits, by subject and labels in
+// the database and by an optional bounded Go predicate. [Engine.Sweep] fires
 // due Deadline and LeaseExpiry events; schedule it with [Engine.SweepJob].
 // Transitions stage messages in a github.com/luminyra/dove/outbox in the
 // same transaction, and join the application's cask transaction or the

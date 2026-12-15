@@ -117,7 +117,7 @@ func (m *MemoryStore) list(ctx context.Context, kind string, q Query, after stri
 	m.view(ctx, func(rows map[string]record, _ map[[2]string]string) {
 		for _, r := range rows {
 			if r.Kind == kind && r.ID > after && (len(q.States) == 0 || slices.Contains(q.States, r.State)) &&
-				(q.Subject == "" || r.Subject == q.Subject) {
+				(q.Subject == "" || r.Subject == q.Subject) && (q.LeaseOwner == "" || r.LeaseOwner == q.LeaseOwner) {
 				out = append(out, clone(r))
 			}
 		}
@@ -185,17 +185,30 @@ func (tx *memoryTx) update(ctx context.Context, r record, _ int64) error {
 	return nil
 }
 
-func (tx *memoryTx) next(ctx context.Context, kind string, states []State, now time.Time) (record, error) {
-	var best *record
+func (tx *memoryTx) next(ctx context.Context, kind string, states []State, now time.Time, sel selector) (record, error) {
+	var found []record
 	for _, r := range tx.rows {
-		if r.Kind == kind && slices.Contains(states, r.State) && !r.lease().Held(now) && (best == nil || r.ID < best.ID) {
-			best = &r
+		if r.Kind == kind && slices.Contains(states, r.State) && !r.lease().Held(now) && sel.admits(r, now) {
+			found = append(found, r)
 		}
 	}
-	if best == nil {
-		return record{}, errs.Errorf("%w: %s", ErrNoWork, kind)
+	slices.SortFunc(found, func(a, b record) int { return cmp.Compare(a.ID, b.ID) })
+	for i, r := range found {
+		if sel.match == nil {
+			return clone(r), nil
+		}
+		if i == sel.scan {
+			break
+		}
+		ok, err := sel.match(r)
+		if err != nil {
+			return record{}, err
+		}
+		if ok {
+			return clone(r), nil
+		}
 	}
-	return clone(*best), nil
+	return record{}, errs.Errorf("%w: %s", ErrNoWork, kind)
 }
 
 func (tx *memoryTx) stage(ctx context.Context, msgs []dove.Message) error {
@@ -211,5 +224,6 @@ func clone(r record) record {
 	r.Data = bytes.Clone(r.Data)
 	r.Progress = bytes.Clone(r.Progress)
 	r.Result = bytes.Clone(r.Result)
+	r.Labels = slices.Clone(r.Labels)
 	return r
 }

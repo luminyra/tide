@@ -6,6 +6,27 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `Kind.ClaimWith` and `Kind.ClaimNextWith` take a `Claim[T]`: a claim that writes a `Change[T]` (data update, deadline, labels, progress, messages) in its transaction, conditional on `Change.Version` or `Change.Lease`.
+- `Filter[T]` for `ClaimNextWith`: `Subjects`, `Within` (labels ⊆ set), `Has` (labels ⊇ set) and `SkipOverdue` run inside the `FOR UPDATE SKIP LOCKED` query; `Match` is a Go predicate over at most `Scan` candidates that locks only the one it accepts.
+- `Process.Labels`, `Start.Labels` and `Change.Labels`: indexed tags such as required capabilities, sorted and deduplicated.
+- Lease continuation: a claim event from a leased state, fired by the owner of the live lease, keeps the lease generation. `Event.NoAttempt` makes a claim a reservation that does not count an attempt, so a delivery can be acknowledged as an execution under one lease.
+- `Leased` events may enter leased states, keeping the lease.
+- `Kind.Transfer` hands a lease to another owner and increments the generation; `Query.LeaseOwner` lists the processes an owner holds.
+- `Spec.DeadlineFor` computes the deadline of a state the transition gives none for, including transitions the sweeper fires, so a re-queued process keeps its own absolute deadline.
+- `Spec.OnEntry` receives an `Entry[T]` with the previous state, the previous lease and the trigger.
+- `SQLStore.Upgrade` returns the statements that upgrade a v0.1 table; see "Upgrade from v0.1" in the README.
+
+### Changed
+
+- The table has a `labels` column (`JSONB`, or JSON text on SQLite) and new `_owner` and, on PostgreSQL, `_labels` indexes. On PostgreSQL `Schema` now includes the upgrade statements and stays idempotent; on SQLite run `Upgrade` once on a v0.1 table. Apply them before starting the new version.
+- A duplicate claim by the owner of the live lease now renews the lease to the claim's TTL (and bumps the version) before returning `ErrDuplicate`.
+
+### Deprecated
+
+- `Spec.OnEnter`: use `Spec.OnEntry`. Setting both is `ErrInvalid`.
+
 ## [0.1.0] - 2026-12-15
 
 Released as `v0.1.0`.

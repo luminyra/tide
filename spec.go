@@ -56,13 +56,21 @@ type Event struct {
 	// On is what fires the event. The zero value is Signal.
 	On Trigger
 	// Claim makes the event acquire an execution lease: it is fired with
-	// [Kind.Claim] or [Kind.ClaimNext], increments the lease generation and
-	// the attempt counter, and its To state is a leased state. Only claim
-	// events enter leased states.
+	// [Kind.Claim], [Kind.ClaimNext] or their With forms, increments the
+	// lease generation and the attempt counter, and its To state is a
+	// leased state. From a leased state, the owner that holds the live
+	// lease continues it instead: the generation stays, so a reservation
+	// such as a delivery can turn into an execution under one lease. Only
+	// claim events and Leased events enter leased states.
 	Claim bool
+	// NoAttempt keeps a claim event from counting an attempt, for a
+	// reservation that a later claim of the same owner turns into an
+	// execution, such as a delivery awaiting acknowledgement.
+	NoAttempt bool
 	// Leased makes the event require the current lease, given in
 	// Change.Lease: a result from an executor whose lease was taken over is
 	// refused with ErrStaleLease. Its From states must be leased states.
+	// A Leased event may enter another leased state, which keeps the lease.
 	Leased bool
 	// MaxAttempts restricts a LeaseExpiry event to processes with fewer
 	// attempts, so that a retry event gives way to the next LeaseExpiry event
@@ -97,15 +105,29 @@ type Spec[T any] struct {
 	// Events lists the allowed transitions.
 	Events []Event
 	// Timeouts sets the deadline of a state that has a Deadline event when
-	// the transition into it, or Start, gives none: the deadline is then the
-	// transition time plus the duration.
+	// the transition into it, or Start, gives none and DeadlineFor returns
+	// zero: the deadline is then the transition time plus the duration.
 	Timeouts map[State]time.Duration
-	// OnEnter runs inside the transaction after every transition and after
-	// Start, with the process in its new state. It can write the
-	// application's own rows in the same transaction, and the messages it
-	// returns are staged with the transition's. An error rolls the
-	// transition back. Keep it fast and free of external effects: it may
-	// run again when the transaction is retried.
+	// DeadlineFor, when set, computes the deadline of a state that has a
+	// Deadline event when the transition into it, or Start, gives none,
+	// including the transitions the sweeper fires. It sees the process in
+	// its new state with its new data, so a process can keep an absolute
+	// deadline of its own, such as a start-by time stored in its data,
+	// across retries. Zero falls back to Timeouts. Keep it pure and fast.
+	DeadlineFor func(e Entry[T]) time.Time
+	// OnEntry runs inside the transaction after every transition and after
+	// Start, with the process in its new state, the state it left and the
+	// lease it had. It can write the application's own rows in the same
+	// transaction, and the messages it returns are staged with the
+	// transition's. An error rolls the transition back. Keep it fast and
+	// free of external effects: it may run again when the transaction is
+	// retried.
+	OnEntry func(ctx context.Context, e Entry[T]) ([]dove.Message, error)
+	// OnEnter is OnEntry with the new process only. Set at most one of
+	// them.
+	//
+	// Deprecated: use OnEntry, which also gets the previous state and
+	// lease.
 	OnEnter func(ctx context.Context, p Process[T]) ([]dove.Message, error)
 }
 
@@ -147,6 +169,9 @@ func compile[T any](s Spec[T]) (*spec, error) {
 	}
 	if s.Kind == "" {
 		return nil, invalid("spec has no kind")
+	}
+	if s.OnEnter != nil && s.OnEntry != nil {
+		return nil, invalid("kind %q: both OnEnter and OnEntry set", s.Kind)
 	}
 	fail := func(format string, args ...any) error {
 		return invalid("kind %q: "+format, append([]any{s.Kind}, args...)...)
@@ -225,6 +250,9 @@ func compile[T any](s Spec[T]) (*spec, error) {
 		if e.Claim && e.Leased {
 			return nil, fail("event %q both claims and requires a lease", e.Name)
 		}
+		if e.NoAttempt && !e.Claim {
+			return nil, fail("event %q: NoAttempt applies only to claim events", e.Name)
+		}
 		if e.MaxAttempts < 0 || (e.MaxAttempts != 0 && e.On != LeaseExpiry) {
 			return nil, fail("event %q: MaxAttempts applies only to LeaseExpiry events", e.Name)
 		}
@@ -238,8 +266,8 @@ func compile[T any](s Spec[T]) (*spec, error) {
 	}
 	// Second pass: rules that depend on the set of leased states.
 	for _, e := range sortedEvents(c.events) {
-		if c.leased[e.To] && !e.Claim {
-			return nil, fail("event %q enters leased state %q without claiming", e.Name, e.To)
+		if c.leased[e.To] && !e.Claim && !e.Leased {
+			return nil, fail("event %q enters leased state %q without claiming or holding the lease", e.Name, e.To)
 		}
 		for _, st := range e.From {
 			if e.Claim && c.reconcile[st] {

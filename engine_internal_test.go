@@ -80,7 +80,12 @@ func TestCompileRejects(t *testing.T) {
 		"timeout without deadline event": func(s *Spec[item]) {
 			s.Timeouts = map[State]time.Duration{"queued": time.Minute}
 		},
-		"zero timeout": func(s *Spec[item]) { s.Timeouts = map[State]time.Duration{"waiting": 0} },
+		"zero timeout":         func(s *Spec[item]) { s.Timeouts = map[State]time.Duration{"waiting": 0} },
+		"no attempt on signal": func(s *Spec[item]) { s.Events[4].NoAttempt = true },
+		"both hooks": func(s *Spec[item]) {
+			s.OnEnter = func(context.Context, Process[item]) ([]dove.Message, error) { return nil, nil }
+			s.OnEntry = func(context.Context, Entry[item]) ([]dove.Message, error) { return nil, nil }
+		},
 	}
 	for name, mutate := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -362,5 +367,40 @@ func TestSweepFailures(t *testing.T) {
 	got, _ := k.Get(ctx, p.ID)
 	if got.State != "queued" {
 		t.Fatalf("state %q after the job", got.State)
+	}
+}
+
+func TestHooksOnCorruptData(t *testing.T) {
+	ctx := t.Context()
+	m := NewMemoryStore()
+	e, _ := New(m, Config{})
+	spec := validSpec()
+	spec.OnEntry = func(context.Context, Entry[item]) ([]dove.Message, error) { return nil, nil }
+	spec.DeadlineFor = func(Entry[item]) time.Time { return time.Time{} }
+	k := MustRegister(e, spec)
+	p, err := k.Start(ctx, Start[item]{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	q, err := k.Fire(ctx, p.ID, "wait", Change[item]{})
+	if err != nil || q.Deadline.IsZero() {
+		t.Fatalf("a zero DeadlineFor falls back to Timeouts: %+v, %v", q, err)
+	}
+	corrupt := func(id string) {
+		r := m.rows[id]
+		r.Data = []byte("{")
+		m.rows[id] = r
+	}
+	p, _ = k.Start(ctx, Start[item]{})
+	corrupt(p.ID)
+	if _, err := k.Fire(ctx, p.ID, "wait", Change[item]{}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("deadline of corrupt data: %v", err)
+	}
+	if _, err := k.ClaimNextWith(ctx, Claim[item]{Event: "start", Owner: "w", TTL: time.Minute,
+		Filter: Filter[item]{Match: func(Process[item]) bool { return true }}}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("match on corrupt data: %v", err)
+	}
+	if _, err := k.Cancel(ctx, p.ID, Change[item]{}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("entry of corrupt data: %v", err)
 	}
 }

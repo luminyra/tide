@@ -126,3 +126,67 @@ func Example_execution() {
 	// unknown charge-981
 	// succeeded {"charge":"charge-981"}
 }
+
+type Task struct {
+	StartBy time.Time `json:"start_by"`
+	Holder  string    `json:"holder,omitempty"`
+}
+
+// Tasks are delivered to executors by capability, acknowledged under the
+// delivery's lease, and keep their own start-by deadline when a delivery
+// lapses.
+func Example_delivery() {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 15, 9, 0, 0, 0, time.UTC)
+	engine, _ := tide.New(tide.NewMemoryStore(), tide.Config{Now: func() time.Time { return now }})
+	tasks := tide.MustRegister(engine, tide.Spec[Task]{
+		Kind:    "task",
+		States:  []tide.State{"queued", "delivered", "running", "done", "expired"},
+		Initial: "queued",
+		Final:   []tide.State{"done", "expired"},
+		Events: []tide.Event{
+			{Name: "deliver", From: []tide.State{"queued"}, To: "delivered", Claim: true, NoAttempt: true},
+			{Name: "redeliver", From: []tide.State{"delivered"}, To: "queued", On: tide.LeaseExpiry},
+			{Name: "ack", From: []tide.State{"delivered"}, To: "running", Claim: true},
+			{Name: "finish", From: []tide.State{"running"}, To: "done", Leased: true},
+			{Name: "expire", From: []tide.State{"queued"}, To: "expired", On: tide.Deadline},
+		},
+		DeadlineFor: func(e tide.Entry[Task]) time.Time { return e.Data.StartBy },
+		OnEntry: func(_ context.Context, e tide.Entry[Task]) ([]dove.Message, error) {
+			if e.From == "delivered" && e.State == "queued" {
+				fmt.Println("lapsed delivery to", e.PrevLease.Owner)
+			}
+			return nil, nil
+		},
+	})
+	startBy := now.Add(time.Hour)
+	_, _ = tasks.Start(ctx, tide.Start[Task]{Labels: []string{"gpu"}, Data: Task{StartBy: startBy}})
+
+	deliver := func(executor string, caps ...string) (tide.Process[Task], error) {
+		return tasks.ClaimNextWith(ctx, tide.Claim[Task]{
+			Event: "deliver", Owner: executor, TTL: 10 * time.Second,
+			Change: tide.Change[Task]{Update: func(t *Task) error { t.Holder = executor; return nil }},
+			Filter: tide.Filter[Task]{Within: caps, SkipOverdue: true},
+		})
+	}
+	_, err := deliver("cpu-1", "shell")
+	fmt.Println("cpu-1:", errors.Is(err, tide.ErrNoWork))
+	p, _ := deliver("gpu-1", "shell", "gpu")
+	fmt.Println(p.State, p.Data.Holder, p.Attempts)
+
+	// gpu-1 never acknowledges; the task returns with its own deadline.
+	now = now.Add(time.Minute)
+	_, _ = engine.Sweep(ctx)
+	p, _ = tasks.Get(ctx, p.ID)
+	fmt.Println(p.State, p.Deadline.Equal(startBy))
+
+	p, _ = deliver("gpu-2", "gpu")
+	p, _ = tasks.Claim(ctx, p.ID, "ack", "gpu-2", time.Minute)
+	fmt.Println(p.State, p.Lease.Generation, p.Attempts)
+	// Output:
+	// cpu-1: true
+	// delivered gpu-1 0
+	// lapsed delivery to gpu-1
+	// queued true
+	// running 2 1
+}

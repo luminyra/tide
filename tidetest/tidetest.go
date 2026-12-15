@@ -107,6 +107,51 @@ func JobSpec() tide.Spec[Job] {
 	}
 }
 
+// Command is the data of the command kind of the suite: work routed to
+// executors by subject and labels, which must start by StartBy.
+type Command struct {
+	// MinVersion is the executor version the command needs.
+	MinVersion int       `json:"min_version,omitempty"`
+	StartBy    time.Time `json:"start_by,omitzero"`
+	Holder     string    `json:"holder,omitempty"`
+}
+
+// CommandSpec delivers a command under a lease that is not an attempt,
+// which the executor's acknowledgement continues as an execution. A
+// command that returns to the queue keeps its own start-by deadline.
+func CommandSpec() tide.Spec[Command] {
+	return tide.Spec[Command]{
+		Kind:     "command",
+		States:   []tide.State{"queued", "delivered", "running", "done", "failed", "expired", "canceled"},
+		Initial:  "queued",
+		Final:    []tide.State{"done", "failed", "expired", "canceled"},
+		Canceled: "canceled",
+		Events: []tide.Event{
+			{Name: "deliver", From: []tide.State{"queued"}, To: "delivered", Claim: true, NoAttempt: true},
+			{Name: "redeliver", From: []tide.State{"delivered"}, To: "queued", On: tide.LeaseExpiry},
+			{Name: "ack", From: []tide.State{"delivered"}, To: "running", Claim: true},
+			{Name: "pause", From: []tide.State{"running"}, To: "delivered", Leased: true},
+			{Name: "finish", From: []tide.State{"running"}, To: "done", Leased: true},
+			{Name: "retry", From: []tide.State{"running"}, To: "queued", On: tide.LeaseExpiry, MaxAttempts: 3},
+			{Name: "exhaust", From: []tide.State{"running"}, To: "failed", On: tide.LeaseExpiry},
+			{Name: "expire", From: []tide.State{"queued"}, To: "expired", On: tide.Deadline},
+		},
+		DeadlineFor: func(e tide.Entry[Command]) time.Time {
+			if e.State == "queued" {
+				return e.Data.StartBy
+			}
+			return time.Time{}
+		},
+	}
+}
+
+// entered is an Entry as the command kind's OnEntry saw it.
+type entered struct {
+	from, to tide.State
+	prev     string
+	trigger  tide.Trigger
+}
+
 type env struct {
 	t         *testing.T
 	h         Harness
@@ -115,7 +160,11 @@ type env struct {
 	engine    *tide.Engine
 	approvals *tide.Kind[Approval]
 	jobs      *tide.Kind[Job]
+	commands  *tide.Kind[Command]
 	observed  atomic.Int64
+
+	mu      sync.Mutex
+	entries []entered
 }
 
 func newEnv(t *testing.T, h Harness) *env {
@@ -138,6 +187,14 @@ func (e *env) open(s tide.Store) {
 	e.engine = engine
 	e.approvals = tide.MustRegister(engine, ApprovalSpec())
 	e.jobs = tide.MustRegister(engine, JobSpec())
+	spec := CommandSpec()
+	spec.OnEntry = func(_ context.Context, en tide.Entry[Command]) ([]dove.Message, error) {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		e.entries = append(e.entries, entered{from: en.From, to: en.State, prev: en.PrevLease.Owner, trigger: en.Trigger})
+		return nil, nil
+	}
+	e.commands = tide.MustRegister(engine, spec)
 }
 
 func (e *env) startApproval(key string) tide.Process[Approval] {
@@ -199,6 +256,10 @@ func Run(t *testing.T, h Harness) {
 		{"LeaseExpiryRetriesThenReconciles", testReconcile},
 		{"CancelIsFinal", testCancel},
 		{"ClaimNext", testClaimNext},
+		{"ClaimNextFiltered", testClaimFilter},
+		{"ConcurrentFilteredClaims", testConcurrentFilteredClaims},
+		{"LeaseContinuesAndTransfers", testLeaseContinues},
+		{"RequeueKeepsOwnDeadline", testOwnDeadline},
 		{"ConcurrentClaimNext", testConcurrentClaimNext},
 		{"List", testList},
 		{"HooksAndMessages", testHooks},
@@ -915,5 +976,298 @@ func testRestart(t *testing.T, e *env) {
 	}
 	if n, err := empty.Sweep(ctx); n != 0 || err != nil {
 		t.Fatalf("empty engine swept %d, %v", n, err)
+	}
+}
+
+func (e *env) startCommand(in tide.Start[Command]) tide.Process[Command] {
+	e.t.Helper()
+	p, err := e.commands.Start(e.t.Context(), in)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	e.clock.Advance(time.Millisecond)
+	return p
+}
+
+// deliverTo is the claim of an executor with capabilities caps at version.
+func deliverTo(owner string, caps []string, version int) tide.Claim[Command] {
+	return tide.Claim[Command]{
+		Event: "deliver", Owner: owner, TTL: time.Minute,
+		Change: tide.Change[Command]{Update: func(c *Command) error { c.Holder = owner; return nil }},
+		Filter: tide.Filter[Command]{
+			Subjects: []string{owner, "*"},
+			Within:   caps,
+			Match:    func(p tide.Process[Command]) bool { return p.Data.MinVersion <= version },
+		},
+	}
+}
+
+func testClaimFilter(t *testing.T, e *env) {
+	ctx := t.Context()
+	a := e.startCommand(tide.Start[Command]{Subject: "w1", Labels: []string{"shell"}})
+	b := e.startCommand(tide.Start[Command]{Subject: "*", Labels: []string{"browser"}})
+	c := e.startCommand(tide.Start[Command]{Subject: "*"})
+	d := e.startCommand(tide.Start[Command]{Subject: "*", Labels: []string{"shell", "gpu", "shell"}, Data: Command{MinVersion: 2}})
+	other := e.startCommand(tide.Start[Command]{Subject: "w2"})
+	if !slices.Equal(d.Labels, []string{"gpu", "shell"}) {
+		t.Fatalf("labels %v", d.Labels)
+	}
+	if _, err := e.commands.Start(ctx, tide.Start[Command]{Labels: []string{""}}); !errors.Is(err, tide.ErrInvalid) {
+		t.Fatalf("empty label: %v", err)
+	}
+	// w1 runs shell commands: its own, then the shared unlabeled one.
+	p, err := e.commands.ClaimNextWith(ctx, deliverTo("w1", []string{"shell"}, 1))
+	if err != nil || p.ID != a.ID || p.Data.Holder != "w1" || p.State != "delivered" || p.Attempts != 0 || p.Lease.Generation != 1 {
+		t.Fatalf("first %+v, %v", p, err)
+	}
+	p, err = e.commands.ClaimNextWith(ctx, deliverTo("w1", []string{"shell"}, 1))
+	if err != nil || p.ID != c.ID {
+		t.Fatalf("second %s, %v; want %s", p.ID, err, c.ID)
+	}
+	if _, err := e.commands.ClaimNextWith(ctx, deliverTo("w1", []string{"shell"}, 1)); !errors.Is(err, tide.ErrNoWork) {
+		t.Fatalf("nothing left for w1: %v", err)
+	}
+	// The GPU command needs version 2: Match turns down version 1.
+	gpu := deliverTo("w3", []string{"gpu", "shell"}, 1)
+	gpu.Filter.Has = []string{"gpu"}
+	if _, err := e.commands.ClaimNextWith(ctx, gpu); !errors.Is(err, tide.ErrNoWork) {
+		t.Fatalf("old version: %v", err)
+	}
+	gpu = deliverTo("w3", []string{"gpu", "shell", "browser"}, 2)
+	gpu.Filter.Has = []string{"gpu"}
+	if p, err = e.commands.ClaimNextWith(ctx, gpu); err != nil || p.ID != d.ID {
+		t.Fatalf("gpu %s, %v; want %s", p.ID, err, d.ID)
+	}
+	// An empty Within admits unlabeled processes only.
+	if p, err = e.commands.ClaimNextWith(ctx, deliverTo("w2", []string{}, 1)); err != nil || p.ID != other.ID {
+		t.Fatalf("unlabeled %s, %v; want %s", p.ID, err, other.ID)
+	}
+	// Scan bounds Match.
+	z := e.startCommand(tide.Start[Command]{Subject: "*"})
+	pick := deliverTo("w4", nil, 1)
+	pick.Filter.Match = func(p tide.Process[Command]) bool { return p.ID != b.ID }
+	pick.Filter.Scan = 1
+	if _, err := e.commands.ClaimNextWith(ctx, pick); !errors.Is(err, tide.ErrNoWork) {
+		t.Fatalf("scan of one: %v", err)
+	}
+	pick.Filter.Scan = 0
+	if p, err = e.commands.ClaimNextWith(ctx, pick); err != nil || p.ID != z.ID {
+		t.Fatalf("after a mismatch %s, %v; want %s", p.ID, err, z.ID)
+	}
+	for _, bad := range []tide.Filter[Command]{{Scan: -1}, {Within: []string{""}}, {Has: []string{""}}} {
+		cl := deliverTo("w9", nil, 1)
+		cl.Filter = bad
+		if _, err := e.commands.ClaimNextWith(ctx, cl); !errors.Is(err, tide.ErrInvalid) {
+			t.Fatalf("filter %+v: %v", bad, err)
+		}
+	}
+	// A process past its deadline can be left to the sweeper.
+	late := e.startCommand(tide.Start[Command]{Subject: "*", Data: Command{StartBy: e.clock.Now().Add(time.Second)}})
+	if !late.Deadline.Equal(late.Data.StartBy) {
+		t.Fatalf("start deadline %v, want %v", late.Deadline, late.Data.StartBy)
+	}
+	e.clock.Advance(time.Second)
+	skip := deliverTo("w5", []string{}, 1)
+	skip.Filter.SkipOverdue = true
+	skip.Filter.Match = nil
+	if _, err := e.commands.ClaimNextWith(ctx, skip); !errors.Is(err, tide.ErrNoWork) {
+		t.Fatalf("overdue claimed: %v", err)
+	}
+	if n := e.sweep(); n != 1 {
+		t.Fatalf("swept %d", n)
+	}
+	// Labels change with a transition.
+	q, err := e.commands.Cancel(ctx, d.ID, tide.Change[Command]{Labels: []string{"z", "a"}})
+	if err != nil || !slices.Equal(q.Labels, []string{"a", "z"}) {
+		t.Fatalf("relabeled %v, %v", q.Labels, err)
+	}
+	if _, err := e.commands.Cancel(ctx, c.ID, tide.Change[Command]{Labels: []string{""}}); !errors.Is(err, tide.ErrInvalid) {
+		t.Fatalf("empty label in a change: %v", err)
+	}
+}
+
+func testLeaseContinues(t *testing.T, e *env) {
+	ctx := t.Context()
+	x := e.startCommand(tide.Start[Command]{Subject: "*"})
+	claim := func(event, owner string, c tide.Change[Command]) (tide.Process[Command], error) {
+		return e.commands.ClaimWith(ctx, x.ID, tide.Claim[Command]{Event: event, Owner: owner, TTL: 30 * time.Second, Change: c})
+	}
+	d, err := claim("deliver", "w1", tide.Change[Command]{Update: func(c *Command) error { c.Holder = "w1"; return nil }})
+	if err != nil || d.State != "delivered" || d.Attempts != 0 || d.Lease.Generation != 1 || d.Data.Holder != "w1" {
+		t.Fatalf("delivered %+v, %v", d, err)
+	}
+	// A retried delivery renews the lease and changes nothing else.
+	e.clock.Advance(10 * time.Second)
+	again, err := claim("deliver", "w1", tide.Change[Command]{Update: func(c *Command) error { c.Holder = "nobody"; return nil }})
+	wantErr(t, err, tide.ErrDuplicate)
+	if again.Lease.Generation != 1 || !again.Lease.Expires.Equal(e.clock.Now().Add(30*time.Second)) || again.Data.Holder != "w1" {
+		t.Fatalf("renewed %+v", again)
+	}
+	if _, err := claim("deliver", "w2", tide.Change[Command]{}); !errors.Is(err, tide.ErrLeased) {
+		t.Fatalf("delivery to another owner: %v", err)
+	}
+	if _, err := claim("ack", "w2", tide.Change[Command]{}); !errors.Is(err, tide.ErrLeased) {
+		t.Fatalf("ack by another owner: %v", err)
+	}
+	if _, err := claim("ack", "w1", tide.Change[Command]{Lease: tide.Lease{Owner: "w1", Generation: 7}}); !errors.Is(err, tide.ErrStaleLease) {
+		t.Fatalf("ack under another lease: %v", err)
+	}
+	if _, err := claim("ack", "w1", tide.Change[Command]{Version: 1}); !errors.Is(err, tide.ErrConflict) {
+		t.Fatalf("ack at an old version: %v", err)
+	}
+	page, err := e.commands.List(ctx, tide.Query{LeaseOwner: "w1"})
+	if err != nil || len(page.Items) != 1 || page.Items[0].ID != x.ID {
+		t.Fatalf("w1 holds %+v, %v", page.Items, err)
+	}
+	// The acknowledgement continues the lease as an attempt.
+	r, err := claim("ack", "w1", tide.Change[Command]{Lease: again.Lease, Progress: "started"})
+	if err != nil || r.State != "running" || r.Attempts != 1 || r.Lease.Generation != 1 || string(r.Progress) != `"started"` {
+		t.Fatalf("acked %+v, %v", r, err)
+	}
+	// The work moves to w1's next session.
+	if _, err := e.commands.Transfer(ctx, x.ID, d.Lease, "w1#2", time.Minute); err != nil {
+		t.Fatal(err) // an older Expires does not matter, owner and generation do
+	}
+	cur, _ := e.commands.Get(ctx, x.ID)
+	if cur.Lease.Owner != "w1#2" || cur.Lease.Generation != 2 || cur.State != "running" || cur.Attempts != 1 {
+		t.Fatalf("transferred %+v", cur)
+	}
+	if _, err := e.commands.Transfer(ctx, x.ID, r.Lease, "w3", time.Minute); !errors.Is(err, tide.ErrStaleLease) {
+		t.Fatalf("transfer of a stale lease: %v", err)
+	}
+	for _, bad := range []struct {
+		to  string
+		ttl time.Duration
+	}{{"", time.Minute}, {"w3", 0}} {
+		if _, err := e.commands.Transfer(ctx, x.ID, cur.Lease, bad.to, bad.ttl); !errors.Is(err, tide.ErrInvalid) {
+			t.Fatalf("transfer to %q for %v: %v", bad.to, bad.ttl, err)
+		}
+	}
+	if _, err := e.commands.Heartbeat(ctx, x.ID, r.Lease, time.Minute); !errors.Is(err, tide.ErrStaleLease) {
+		t.Fatalf("heartbeat of the old owner: %v", err)
+	}
+	if page, _ := e.commands.List(ctx, tide.Query{LeaseOwner: "w1"}); len(page.Items) != 0 {
+		t.Fatalf("w1 still holds %d", len(page.Items))
+	}
+	// A Leased event enters another leased state with the lease.
+	p, err := e.commands.Fire(ctx, x.ID, "pause", tide.Change[Command]{Lease: cur.Lease})
+	if err != nil || p.State != "delivered" || p.Lease != cur.Lease {
+		t.Fatalf("paused %+v, %v", p, err)
+	}
+	p, err = e.commands.ClaimWith(ctx, x.ID, tide.Claim[Command]{Event: "ack", Owner: "w1#2", TTL: time.Minute})
+	if err != nil || p.Attempts != 2 || p.Lease.Generation != 2 {
+		t.Fatalf("resumed %+v, %v", p, err)
+	}
+	done, err := e.commands.Fire(ctx, x.ID, "finish", tide.Change[Command]{Lease: p.Lease})
+	if err != nil || done.State != "done" {
+		t.Fatalf("finished %+v, %v", done, err)
+	}
+	if _, err := e.commands.Transfer(ctx, x.ID, p.Lease, "w3", time.Minute); !errors.Is(err, tide.ErrFinished) {
+		t.Fatalf("transfer after the end: %v", err)
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	want := []entered{
+		{"", "queued", "", tide.Signal},
+		{"queued", "delivered", "", tide.Signal},
+		{"delivered", "running", "w1", tide.Signal},
+		{"running", "delivered", "w1#2", tide.Signal},
+		{"delivered", "running", "w1#2", tide.Signal},
+		{"running", "done", "w1#2", tide.Signal},
+	}
+	if !slices.Equal(e.entries, want) {
+		t.Fatalf("entries %+v, want %+v", e.entries, want)
+	}
+}
+
+func testOwnDeadline(t *testing.T, e *env) {
+	ctx := t.Context()
+	startBy := e.clock.Now().Add(10 * time.Minute)
+	x := e.startCommand(tide.Start[Command]{Data: Command{StartBy: startBy}})
+	if !x.Deadline.Equal(startBy) {
+		t.Fatalf("deadline %v, want %v", x.Deadline, startBy)
+	}
+	// An unacknowledged delivery lapses and returns with its deadline.
+	if _, err := e.commands.ClaimNext(ctx, "deliver", "w1", time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	e.clock.Advance(time.Minute)
+	if n := e.sweep(); n != 1 {
+		t.Fatalf("swept %d", n)
+	}
+	p, _ := e.commands.Get(ctx, x.ID)
+	if p.State != "queued" || p.Attempts != 0 || !p.Deadline.Equal(startBy) {
+		t.Fatalf("redelivered %+v", p)
+	}
+	// So does a lost execution.
+	d, err := e.commands.ClaimNext(ctx, "deliver", "w2", time.Minute)
+	if err != nil || d.Lease.Generation != 2 {
+		t.Fatalf("second delivery %+v, %v", d, err)
+	}
+	if _, err := e.commands.Claim(ctx, x.ID, "ack", "w2", time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	e.clock.Advance(time.Minute)
+	if n := e.sweep(); n != 1 {
+		t.Fatalf("swept %d", n)
+	}
+	p, _ = e.commands.Get(ctx, x.ID)
+	if p.State != "queued" || p.Event != "retry" || p.Attempts != 1 || !p.Deadline.Equal(startBy) {
+		t.Fatalf("retried %+v", p)
+	}
+	e.clock.Advance(10 * time.Minute)
+	if n := e.sweep(); n != 1 {
+		t.Fatalf("swept %d", n)
+	}
+	p, _ = e.commands.Get(ctx, x.ID)
+	wantState(t, p, "expired")
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if got := e.entries[2]; got != (entered{"delivered", "queued", "w1", tide.LeaseExpiry}) {
+		t.Fatalf("redelivery entry %+v", got)
+	}
+}
+
+func testConcurrentFilteredClaims(t *testing.T, e *env) {
+	ctx := t.Context()
+	const n = 8
+	for i := range n {
+		e.startCommand(tide.Start[Command]{Subject: "*", Labels: []string{"shell"}, Data: Command{MinVersion: i % 2}})
+	}
+	var mu sync.Mutex
+	seen := map[string]bool{}
+	claim := func(owner string) error {
+		p, err := e.commands.ClaimNextWith(ctx, deliverTo(owner, []string{"shell"}, 1))
+		if err != nil {
+			return err
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if seen[p.ID] {
+			t.Errorf("%s claimed twice", p.ID)
+		}
+		seen[p.ID] = true
+		return nil
+	}
+	var wg sync.WaitGroup
+	for i := range n + 2 {
+		wg.Go(func() {
+			if err := claim(fmt.Sprint("w", i)); err != nil && !errors.Is(err, tide.ErrNoWork) {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	for {
+		err := claim("late")
+		if errors.Is(err, tide.ErrNoWork) {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(seen) != n {
+		t.Fatalf("claimed %d of %d", len(seen), n)
 	}
 }

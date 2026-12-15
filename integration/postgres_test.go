@@ -335,3 +335,5 @@ func TestIntegrationPostgresTwoEngines(t *testing.T) {
 		}
 	}
 }
+
+func TestIntegrationPostgresUpgrade(t *testing.T) { testUpgrade(t, postgres()) }

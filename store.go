@@ -33,8 +33,10 @@ type writer interface {
 	// update writes r if the stored version is still prev.
 	update(ctx context.Context, r record, prev int64) error
 	// next locks the oldest process of kind in one of states that no live
-	// lease holds, skipping processes locked by other transactions.
-	next(ctx context.Context, kind string, states []State, now time.Time) (record, error)
+	// lease holds and that sel admits, skipping processes locked by other
+	// transactions. With sel.match, it examines at most sel.scan
+	// candidates.
+	next(ctx context.Context, kind string, states []State, now time.Time, sel selector) (record, error)
 	// stage stages messages for publication when the transaction commits.
 	stage(ctx context.Context, msgs []dove.Message) error
 	// afterCommit runs fn once the transaction commits, or at once when the

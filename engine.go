@@ -97,9 +97,10 @@ func (e *Engine) now() time.Time { return e.clock().UTC().Truncate(time.Microsec
 // run each change in a transaction: the one ctx carries, see [WithTx], or
 // one of their own.
 type Kind[T any] struct {
-	e       *Engine
-	s       *spec
-	onEnter func(context.Context, Process[T]) ([]dove.Message, error)
+	e           *Engine
+	s           *spec
+	onEntry     func(context.Context, Entry[T]) ([]dove.Message, error)
+	deadlineFor func(Entry[T]) time.Time
 }
 
 // Register validates spec and adds its kind to e. Register each kind once,
@@ -110,7 +111,10 @@ func Register[T any](e *Engine, spec Spec[T]) (*Kind[T], error) {
 	if err != nil {
 		return nil, err
 	}
-	k := &Kind[T]{e: e, s: c, onEnter: spec.OnEnter}
+	k := &Kind[T]{e: e, s: c, onEntry: spec.OnEntry, deadlineFor: spec.DeadlineFor}
+	if f := spec.OnEnter; f != nil {
+		k.onEntry = func(ctx context.Context, e Entry[T]) ([]dove.Message, error) { return f(ctx, e.Process) }
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.kinds[c.kind] != nil {
@@ -196,13 +200,17 @@ func (k *Kind[T]) Start(ctx context.Context, in Start[T]) (Process[T], error) {
 	if err != nil {
 		return Process[T]{}, err
 	}
+	tags, err := labels(in.Labels)
+	if err != nil {
+		return Process[T]{}, err
+	}
 	var out record
 	var refused error
 	err = k.e.store.tx(ctx, func(ctx context.Context, w writer) error {
 		refused = nil
 		now := k.e.now()
 		r := record{
-			ID: in.ID, Kind: k.s.kind, Key: in.Key, Subject: in.Subject, State: k.s.initial,
+			ID: in.ID, Kind: k.s.kind, Key: in.Key, Subject: in.Subject, Labels: tags, State: k.s.initial,
 			Version: 1, Data: data, Created: now, Updated: now,
 		}
 		if r.ID == "" {
@@ -211,7 +219,7 @@ func (k *Kind[T]) Start(ctx context.Context, in Start[T]) (Process[T], error) {
 		if r.Key == "" {
 			r.Key = r.ID
 		}
-		if err := k.setDeadline(&r, in.Deadline, now); err != nil {
+		if err := k.setDeadline(&r, record{}, Signal, in.Deadline, now); err != nil {
 			return err
 		}
 		stored, created, err := w.insert(ctx, r)
@@ -223,7 +231,7 @@ func (k *Kind[T]) Start(ctx context.Context, in Start[T]) (Process[T], error) {
 			refused = k.refusal(ErrDuplicate, stored, "start")
 			return nil
 		}
-		return k.entered(ctx, w, stored, "", "", Signal, in.Messages)
+		return k.entered(ctx, w, stored, record{}, "", Signal, in.Messages)
 	})
 	return k.result(out, refused, err)
 }
@@ -277,76 +285,6 @@ func (k *Kind[T]) Cancel(ctx context.Context, id string, c Change[T]) (Process[T
 		}
 		return &step{event: CancelEvent, to: k.s.canceled, trigger: Signal}, nil
 	})
-}
-
-// Claim applies a claim event to the process for owner, with a lease that
-// expires after ttl unless renewed. The returned process carries the new
-// Lease; pass it to Heartbeat, Report and Leased events. A claim by the
-// owner that already holds the lease returns ErrDuplicate with the lease,
-// so a claim can be retried; a claim while another owner's lease is live
-// returns ErrLeased.
-func (k *Kind[T]) Claim(ctx context.Context, id, event, owner string, ttl time.Duration) (Process[T], error) {
-	e, err := k.claimEvent(event, owner, ttl)
-	if err != nil {
-		return Process[T]{}, err
-	}
-	return k.write(ctx, event, lockID(k.s.kind, id), nil, k.claim(e, owner, ttl))
-}
-
-// ClaimNext claims the oldest process of the kind that the claim event
-// applies to and that no live lease holds, as Claim does. Replicas calling
-// it at once get different processes. It returns ErrNoWork when there is
-// none.
-func (k *Kind[T]) ClaimNext(ctx context.Context, event, owner string, ttl time.Duration) (Process[T], error) {
-	e, err := k.claimEvent(event, owner, ttl)
-	if err != nil {
-		return Process[T]{}, err
-	}
-	load := func(ctx context.Context, w writer, now time.Time) (record, error) {
-		return w.next(ctx, k.s.kind, e.From, now)
-	}
-	return k.write(ctx, event, load, nil, k.claim(e, owner, ttl))
-}
-
-func (k *Kind[T]) claimEvent(event, owner string, ttl time.Duration) (*Event, error) {
-	e := k.s.events[event]
-	switch {
-	case e == nil || !e.Claim:
-		return nil, invalid("kind %q has no claim event %q", k.s.kind, event)
-	case owner == "":
-		return nil, invalid("empty lease owner")
-	case ttl <= 0:
-		return nil, invalid("lease ttl %v is not positive", ttl)
-	}
-	return e, nil
-}
-
-func (k *Kind[T]) claim(e *Event, owner string, ttl time.Duration) edit {
-	return func(cur, next *record, now time.Time) (*step, error) {
-		mine := cur.LeaseOwner == owner && cur.Event == e.Name && now.Before(cur.LeaseExpires)
-		if !e.allows(cur.State) {
-			switch {
-			case mine:
-				return nil, ErrDuplicate
-			case !cur.Ended.IsZero():
-				return nil, ErrFinished
-			case cur.Event == e.Name && cur.LeaseOwner != "":
-				return nil, ErrLeased
-			}
-			return nil, ErrTransition
-		}
-		if cur.lease().Held(now) {
-			if mine {
-				return nil, ErrDuplicate
-			}
-			return nil, ErrLeased
-		}
-		next.LeaseOwner = owner
-		next.LeaseGeneration = cur.LeaseGeneration + 1
-		next.LeaseExpires = now.Add(ttl)
-		next.Attempts = cur.Attempts + 1
-		return &step{event: e.Name, to: e.To, trigger: Signal}, nil
-	}
 }
 
 // Heartbeat extends the lease to ttl from now. It returns ErrStaleLease
@@ -420,11 +358,14 @@ func (k *Kind[T]) sweepOne(ctx context.Context, id string) (bool, error) {
 
 var errNotDue = errs.Sentinel("tide: not due")
 
-// step is a state transition decided by an edit.
+// step is a state transition decided by an edit. A step with no To state
+// writes next without a transition and without the change, and returns
+// refuse, as a duplicate claim that renews its lease does.
 type step struct {
 	event   string
 	to      State
 	trigger Trigger
+	refuse  error
 }
 
 // edit decides a change from the current record. It may modify next, and
@@ -459,27 +400,30 @@ func (k *Kind[T]) write(ctx context.Context, name string, load loader, c *Change
 			refused = k.refusal(err, cur, name)
 			return nil
 		}
+		bare := st != nil && st.to == ""
+		if bare {
+			refused = k.refusal(st.refuse, cur, name)
+			st = nil
+		}
 		var msgs []dove.Message
-		if c != nil {
+		if c != nil && !bare {
 			if err := k.apply(&next, c); err != nil {
 				return err
 			}
 			msgs = c.Messages
 		}
-		var from State
+		next.Version = cur.Version + 1
+		next.Updated = now
 		if st != nil {
-			from = cur.State
 			var deadline time.Time
 			var reason string
 			if c != nil {
 				deadline, reason = c.Deadline, c.Reason
 			}
-			if err := k.enter(&next, st, deadline, reason, now); err != nil {
+			if err := k.enter(&next, cur, st, deadline, reason, now); err != nil {
 				return err
 			}
 		}
-		next.Version = cur.Version + 1
-		next.Updated = now
 		if err := w.update(ctx, next, cur.Version); err != nil {
 			return err
 		}
@@ -487,7 +431,7 @@ func (k *Kind[T]) write(ctx context.Context, name string, load loader, c *Change
 		if st == nil {
 			return w.stage(ctx, msgs)
 		}
-		return k.entered(ctx, w, next, from, st.event, st.trigger, msgs)
+		return k.entered(ctx, w, next, cur, st.event, st.trigger, msgs)
 	})
 	return k.result(out, refused, err)
 }
@@ -517,6 +461,11 @@ func (k *Kind[T]) apply(next *record, c *Change[T]) error {
 			return err
 		}
 	}
+	if c.Labels != nil {
+		if next.Labels, err = labels(c.Labels); err != nil {
+			return err
+		}
+	}
 	if c.ExternalID != "" {
 		next.ExternalID = c.ExternalID
 	}
@@ -526,8 +475,8 @@ func (k *Kind[T]) apply(next *record, c *Change[T]) error {
 	return nil
 }
 
-// enter moves next into the step's state.
-func (k *Kind[T]) enter(next *record, st *step, deadline time.Time, reason string, now time.Time) error {
+// enter moves next, which was cur, into the step's state.
+func (k *Kind[T]) enter(next *record, cur record, st *step, deadline time.Time, reason string, now time.Time) error {
 	next.State = st.to
 	next.Event = st.event
 	if !k.s.leased[st.to] {
@@ -543,33 +492,53 @@ func (k *Kind[T]) enter(next *record, st *step, deadline time.Time, reason strin
 		next.Reason = cmp.Or(reason, st.event)
 		return nil
 	}
-	return k.setDeadline(next, deadline, now)
+	return k.setDeadline(next, cur, st.trigger, deadline, now)
 }
 
-func (k *Kind[T]) setDeadline(r *record, deadline time.Time, now time.Time) error {
-	switch {
-	case !deadline.IsZero():
+// setDeadline sets the deadline of r, which entered its state from prev,
+// from the explicit deadline, Spec.DeadlineFor or Spec.Timeouts.
+func (k *Kind[T]) setDeadline(r *record, prev record, trigger Trigger, deadline time.Time, now time.Time) error {
+	if !deadline.IsZero() {
 		if k.s.deadline[r.State] == nil {
 			return invalid("deadline for state %q, which has no deadline event", r.State)
 		}
 		r.Deadline = deadline.UTC().Truncate(time.Microsecond)
-	case k.s.timeouts[r.State] > 0:
-		r.Deadline = now.Add(k.s.timeouts[r.State])
-	default:
-		r.Deadline = time.Time{}
+		return nil
+	}
+	r.Deadline = time.Time{}
+	if k.s.deadline[r.State] == nil {
+		return nil
+	}
+	if k.deadlineFor != nil {
+		e, err := entry[T](*r, prev, trigger)
+		if err != nil {
+			return err
+		}
+		if d := k.deadlineFor(e); !d.IsZero() {
+			r.Deadline = d.UTC().Truncate(time.Microsecond)
+			return nil
+		}
+	}
+	if d := k.s.timeouts[r.State]; d > 0 {
+		r.Deadline = now.Add(d)
 	}
 	return nil
 }
 
-// entered runs the OnEnter hook, stages the messages and schedules the
-// observer.
-func (k *Kind[T]) entered(ctx context.Context, w writer, r record, from State, event string, trigger Trigger, msgs []dove.Message) error {
-	if k.onEnter != nil {
-		p, err := decode[T](r)
+func entry[T any](r, prev record, trigger Trigger) (Entry[T], error) {
+	p, err := decode[T](r)
+	return Entry[T]{Process: p, From: prev.State, PrevLease: prev.lease(), Trigger: trigger}, err
+}
+
+// entered runs the OnEntry hook for r, which entered its state from prev,
+// stages the messages and schedules the observer.
+func (k *Kind[T]) entered(ctx context.Context, w writer, r, prev record, event string, trigger Trigger, msgs []dove.Message) error {
+	if k.onEntry != nil {
+		e, err := entry[T](r, prev, trigger)
 		if err != nil {
 			return err
 		}
-		more, err := k.onEnter(ctx, p)
+		more, err := k.onEntry(ctx, e)
 		if err != nil {
 			return err
 		}
@@ -579,7 +548,7 @@ func (k *Kind[T]) entered(ctx context.Context, w writer, r record, from State, e
 		return err
 	}
 	t := Transition{
-		Kind: r.Kind, ID: r.ID, Key: r.Key, Event: event, From: from, To: r.State,
+		Kind: r.Kind, ID: r.ID, Key: r.Key, Event: event, From: prev.State, To: r.State,
 		Trigger: trigger, Version: r.Version, Finished: !r.Ended.IsZero(), Time: r.Updated,
 	}
 	w.afterCommit(ctx, func(ctx context.Context) { k.e.notify(ctx, t) })

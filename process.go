@@ -2,6 +2,7 @@ package tide
 
 import (
 	"encoding/json/v2"
+	"slices"
 	"time"
 
 	"github.com/luminyra/dove"
@@ -20,6 +21,10 @@ type Process[T any] struct {
 	// Subject is what the process is about, such as the user who must
 	// decide, for listing with Query.Subject. It may be empty.
 	Subject string
+	// Labels are indexed tags of the process, sorted and without
+	// duplicates, such as the capabilities an executor needs. ClaimNextWith
+	// selects by them, see [Filter].
+	Labels []string
 	// State is the current state.
 	State State
 	// Event is the last event applied; Start leaves it empty.
@@ -82,10 +87,13 @@ type Start[T any] struct {
 	ID string
 	// Subject is stored for listing, see Process.Subject.
 	Subject string
+	// Labels are stored for claiming, see Process.Labels. Order and
+	// duplicates do not matter; empty labels are invalid.
+	Labels []string
 	// Data is the initial data.
 	Data T
 	// Deadline is when the initial state's Deadline event fires. Zero uses
-	// the state's timeout from Spec.Timeouts, if any.
+	// Spec.DeadlineFor or the state's timeout from Spec.Timeouts, if any.
 	Deadline time.Time
 	// Messages are staged in the same transaction.
 	Messages []dove.Message
@@ -97,15 +105,20 @@ type Change[T any] struct {
 	// Version, when not zero, must be the process's current version, or the
 	// transition fails with ErrConflict.
 	Version int64
-	// Lease is the executor's lease, required by Leased events.
+	// Lease is the executor's lease, required by Leased events. On a claim
+	// it is optional: when not zero, the claim fails with ErrStaleLease
+	// unless Owner and Generation are the process's current ones.
 	Lease Lease
 	// Update modifies the data. An error aborts the transition and is
 	// returned as it is.
 	Update func(*T) error
-	// Deadline is when the new state's Deadline event fires. Zero uses the
-	// state's timeout from Spec.Timeouts; without one, the transition clears
-	// the deadline.
+	// Deadline is when the new state's Deadline event fires. Zero uses
+	// Spec.DeadlineFor, then the state's timeout from Spec.Timeouts; without
+	// either, the transition clears the deadline.
 	Deadline time.Time
+	// Labels, when not nil, replace the stored labels; an empty, non-nil
+	// slice clears them.
+	Labels []string
 	// Result, when not nil, is stored as the result, encoded as JSON.
 	Result any
 	// Progress, when not nil, is stored as the progress, encoded as JSON.
@@ -136,6 +149,10 @@ type Query struct {
 	States []State
 	// Subject, when not empty, restricts the result to that subject.
 	Subject string
+	// LeaseOwner, when not empty, restricts the result to processes whose
+	// lease that owner holds or held last without anyone taking it over:
+	// the lease may have expired, but the sweeper has not acted on it yet.
+	LeaseOwner string
 	// After is the cursor of the page to return, Page.Next of the previous
 	// one. Empty starts at the first page.
 	After string
@@ -152,6 +169,7 @@ type Page[T any] struct {
 // record is a process in its stored, untyped form.
 type record struct {
 	ID, Kind, Key, Subject  string
+	Labels                  []string
 	State                   State
 	Event                   string
 	Version                 int64
@@ -174,10 +192,13 @@ func (r record) lease() Lease {
 
 func decode[T any](r record) (Process[T], error) {
 	p := Process[T]{
-		ID: r.ID, Kind: r.Kind, Key: r.Key, Subject: r.Subject, State: r.State, Event: r.Event,
+		ID: r.ID, Kind: r.Kind, Key: r.Key, Subject: r.Subject, Labels: slices.Clone(r.Labels), State: r.State, Event: r.Event,
 		Version: r.Version, Deadline: r.Deadline, Lease: r.lease(), Attempts: r.Attempts,
 		Progress: r.Progress, ExternalID: r.ExternalID, Checkpoint: r.Checkpoint, Result: r.Result,
 		Reason: r.Reason, Created: r.Created, Updated: r.Updated, Ended: r.Ended,
+	}
+	if len(p.Labels) == 0 {
+		p.Labels = nil
 	}
 	if len(r.Data) != 0 {
 		if err := json.Unmarshal(r.Data, &p.Data); err != nil {
@@ -193,4 +214,34 @@ func encodeJSON(v any) ([]byte, error) {
 		return nil, invalid("encode JSON: %v", err)
 	}
 	return b, nil
+}
+
+// labels returns ls sorted and without duplicates, never nil.
+func labels(ls []string) ([]string, error) {
+	out := make([]string, 0, len(ls))
+	for _, l := range ls {
+		if l == "" {
+			return nil, invalid("empty label")
+		}
+		out = append(out, l)
+	}
+	slices.Sort(out)
+	return slices.Compact(out), nil
+}
+
+// Entry describes a process entering a state, for Spec.OnEntry and
+// Spec.DeadlineFor. Start enters the initial state from the empty state.
+type Entry[T any] struct {
+	// Process is the process in its new state. Within Spec.DeadlineFor its
+	// Deadline is not set yet.
+	Process[T]
+	// From is the state the process left; empty for Start.
+	From State
+	// PrevLease is the lease before the transition. A transition out of a
+	// leased state clears Process.Lease.Owner; PrevLease still names the
+	// executor that held it, such as the one to tell about a cancellation.
+	PrevLease Lease
+	// Trigger is what fired the event: Signal for Start, Fire, Cancel and
+	// claims, Deadline or LeaseExpiry for the sweeper.
+	Trigger Trigger
 }
