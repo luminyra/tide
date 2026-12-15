@@ -6,6 +6,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-15
+
+Released as `v0.2.0`.
+
 ### Added
 
 - `Kind.ClaimWith` and `Kind.ClaimNextWith` take a `Claim[T]`: a claim that writes a `Change[T]` (data update, deadline, labels, progress, messages) in its transaction, conditional on `Change.Version` or `Change.Lease`.
