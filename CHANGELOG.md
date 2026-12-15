@@ -6,6 +6,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-15
+
+Released as `v0.1.0`.
+
 ### Added
 
 - `Spec[T]` and `Event` define a kind's states and transitions, with `Signal`, `Deadline` and `LeaseExpiry` triggers, final, reconcile, leased and canceled states, per-state timeouts and an `OnEnter` hook; `Register` validates them.
