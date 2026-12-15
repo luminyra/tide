@@ -1,3 +1,5 @@
+<img align="right" src="https://images.luminyra.dev/luminyra/github/tide/logo-v5.webp" alt="A wave curls inside a wooden hourglass." width="96" height="96">
+
 # tide
 
 [![Go Reference](https://pkg.go.dev/badge/github.com/luminyra/tide.svg)](https://pkg.go.dev/github.com/luminyra/tide)
@@ -29,6 +31,8 @@ two executors, can race, and only one of them wins.
   `*sql.Tx`.
 - **Restart-safe timeouts.** Deadlines live in the row. Any replica's
   sweeper fires them, including one started after a crash.
+
+<p align="center"><img src="https://images.luminyra.dev/luminyra/github/tide/cover.webp" alt="Drops fall into a curling wave in a brass hourglass." width="640"></p>
 
 ## Contents
 
@@ -219,6 +223,8 @@ tide uses the engine's clock (`Config.Now`) for every deadline, lease and
 timestamp. Replicas' clocks must agree to well within your lease TTLs.
 
 ## Wait for a decision
+
+<p align="center"><a href="https://images.luminyra.dev/luminyra/github/tide/demo.webp"><img src="https://images.luminyra.dev/luminyra/github/tide/demo.webp" alt="A deployment can be approved while pending or expire at the 24-hour deadline. Once a transition wins, later decisions cannot change the outcome." width="760"></a></p>
 
 Start a process in a waiting state with a deadline, either from
 `Spec.Timeouts` or from `Start.Deadline`. Then fire the decision as a signal
