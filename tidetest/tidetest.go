@@ -1,0 +1,919 @@
+// Package tidetest checks that a tide.Store keeps the guarantees of
+// github.com/luminyra/tide: compare-and-set transitions, signals racing
+// deadlines, lease generations, final states and restarts. tide runs it
+// against its memory store, SQLite and PostgreSQL.
+package tidetest
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/luminyra/dove"
+	"github.com/luminyra/tide"
+)
+
+// Harness supplies the stores under test.
+type Harness struct {
+	// Store returns an empty store.
+	Store func(t *testing.T) tide.Store
+	// Reopen returns a second store on the same data, as a restarted
+	// program would open. Nil reuses the store.
+	Reopen func(t *testing.T, s tide.Store) tide.Store
+	// Staged returns the messages that committed transitions staged, in
+	// order. Nil skips the checks of staged messages.
+	Staged func(t *testing.T, s tide.Store) []dove.Message
+}
+
+// Clock is a manual clock for Config.Now.
+type Clock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+// NewClock returns a clock at a fixed instant.
+func NewClock() *Clock {
+	return &Clock{now: time.Date(2026, 12, 15, 9, 0, 0, 0, time.UTC)}
+}
+
+// Now returns the clock's time.
+func (c *Clock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+// Advance moves the clock forward.
+func (c *Clock) Advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = c.now.Add(d)
+}
+
+// Approval is the data of the approval kind of the suite.
+type Approval struct {
+	Action   string `json:"action"`
+	Approver string `json:"approver,omitempty"`
+}
+
+// Job is the data of the job kind of the suite.
+type Job struct {
+	Command string `json:"command"`
+}
+
+// ApprovalSpec waits for a decision with a one-hour timeout.
+func ApprovalSpec() tide.Spec[Approval] {
+	return tide.Spec[Approval]{
+		Kind:     "approval",
+		States:   []tide.State{"pending", "approved", "rejected", "expired", "canceled"},
+		Initial:  "pending",
+		Final:    []tide.State{"approved", "rejected", "expired", "canceled"},
+		Canceled: "canceled",
+		Events: []tide.Event{
+			{Name: "approve", From: []tide.State{"pending"}, To: "approved"},
+			{Name: "reject", From: []tide.State{"pending"}, To: "rejected"},
+			{Name: "remind", From: []tide.State{"pending"}, To: "pending"},
+			{Name: "expire", From: []tide.State{"pending"}, To: "expired", On: tide.Deadline},
+		},
+		Timeouts: map[tide.State]time.Duration{"pending": time.Hour},
+	}
+}
+
+// JobSpec runs a non-idempotent step on a remote executor: an expired lease
+// is retried until the second attempt, then the outcome is unknown.
+func JobSpec() tide.Spec[Job] {
+	return tide.Spec[Job]{
+		Kind:      "job",
+		States:    []tide.State{"queued", "running", "succeeded", "failed", "unknown", "review", "canceled"},
+		Initial:   "queued",
+		Final:     []tide.State{"succeeded", "failed", "review", "canceled"},
+		Reconcile: []tide.State{"unknown"},
+		Canceled:  "canceled",
+		Events: []tide.Event{
+			{Name: "start", From: []tide.State{"queued"}, To: "running", Claim: true},
+			{Name: "succeed", From: []tide.State{"running"}, To: "succeeded", Leased: true},
+			{Name: "fail", From: []tide.State{"running"}, To: "failed", Leased: true},
+			{Name: "retry", From: []tide.State{"running"}, To: "queued", On: tide.LeaseExpiry, MaxAttempts: 2},
+			{Name: "lost", From: []tide.State{"running"}, To: "unknown", On: tide.LeaseExpiry},
+			{Name: "confirm", From: []tide.State{"unknown"}, To: "succeeded"},
+			{Name: "deny", From: []tide.State{"unknown"}, To: "failed"},
+			{Name: "escalate", From: []tide.State{"unknown"}, To: "review"},
+		},
+	}
+}
+
+type env struct {
+	t         *testing.T
+	h         Harness
+	store     tide.Store
+	clock     *Clock
+	engine    *tide.Engine
+	approvals *tide.Kind[Approval]
+	jobs      *tide.Kind[Job]
+	observed  atomic.Int64
+}
+
+func newEnv(t *testing.T, h Harness) *env {
+	e := &env{t: t, h: h, store: h.Store(t), clock: NewClock()}
+	e.open(e.store)
+	return e
+}
+
+// open starts an engine on s, as a program does at startup.
+func (e *env) open(s tide.Store) {
+	t := e.t
+	engine, err := tide.New(s, tide.Config{
+		Now:        e.clock.Now,
+		SweepBatch: 2,
+		Observe:    func(context.Context, tide.Transition) { e.observed.Add(1) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.engine = engine
+	e.approvals = tide.MustRegister(engine, ApprovalSpec())
+	e.jobs = tide.MustRegister(engine, JobSpec())
+}
+
+func (e *env) startApproval(key string) tide.Process[Approval] {
+	e.t.Helper()
+	p, err := e.approvals.Start(e.t.Context(), tide.Start[Approval]{Key: key, Subject: "alice", Data: Approval{Action: "deploy"}})
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return p
+}
+
+func (e *env) startJob(key string) tide.Process[Job] {
+	e.t.Helper()
+	p, err := e.jobs.Start(e.t.Context(), tide.Start[Job]{Key: key, Data: Job{Command: "send"}})
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return p
+}
+
+func (e *env) sweep() int {
+	e.t.Helper()
+	n, err := e.engine.Sweep(e.t.Context())
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return n
+}
+
+func wantErr(t *testing.T, err, target error) {
+	t.Helper()
+	if !errors.Is(err, target) {
+		t.Fatalf("error %v, want %v", err, target)
+	}
+}
+
+func wantState[T any](t *testing.T, p tide.Process[T], st tide.State) {
+	t.Helper()
+	if p.State != st {
+		t.Fatalf("state %q, want %q", p.State, st)
+	}
+}
+
+// Run runs the suite.
+func Run(t *testing.T, h Harness) {
+	tests := []struct {
+		name string
+		fn   func(*testing.T, *env)
+	}{
+		{"StartIsIdempotentByKey", testStart},
+		{"SignalsAndRefusals", testSignals},
+		{"VersionCheck", testVersion},
+		{"DeadlineFires", testDeadline},
+		{"SignalWinsOverLaterDeadline", testSignalBeatsDeadline},
+		{"ConcurrentSignals", testConcurrentSignals},
+		{"ConcurrentSignalAndDeadline", testConcurrentSignalAndDeadline},
+		{"LeaseLifecycle", testLease},
+		{"StaleLeaseRejected", testStaleLease},
+		{"LeaseExpiryRetriesThenReconciles", testReconcile},
+		{"CancelIsFinal", testCancel},
+		{"ClaimNext", testClaimNext},
+		{"ConcurrentClaimNext", testConcurrentClaimNext},
+		{"List", testList},
+		{"HooksAndMessages", testHooks},
+		{"RestartContinues", testRestart},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) { tt.fn(t, newEnv(t, h)) })
+	}
+}
+
+func testStart(t *testing.T, e *env) {
+	ctx := t.Context()
+	p := e.startApproval("req-1")
+	wantState(t, p, "pending")
+	if p.Version != 1 || p.Key != "req-1" || p.Subject != "alice" || p.Data.Action != "deploy" || p.Event != "" {
+		t.Fatalf("started %+v", p)
+	}
+	if want := e.clock.Now().Add(time.Hour); !p.Deadline.Equal(want) {
+		t.Fatalf("deadline %v, want %v", p.Deadline, want)
+	}
+	again, err := e.approvals.Start(ctx, tide.Start[Approval]{Key: "req-1", Data: Approval{Action: "other"}})
+	wantErr(t, err, tide.ErrDuplicate)
+	if again.ID != p.ID || again.Data.Action != "deploy" {
+		t.Fatalf("duplicate start returned %+v", again)
+	}
+	got, err := e.approvals.Get(ctx, p.ID)
+	if err != nil || got.ID != p.ID || !got.Created.Equal(p.Created) {
+		t.Fatalf("Get = %+v, %v", got, err)
+	}
+	byKey, err := e.approvals.ByKey(ctx, "req-1")
+	if err != nil || byKey.ID != p.ID {
+		t.Fatalf("ByKey = %+v, %v", byKey, err)
+	}
+	// Keys are unique per kind, not across kinds.
+	j := e.startJob("req-1")
+	if j.ID == p.ID {
+		t.Fatal("job reused the approval")
+	}
+	if _, err := e.jobs.Get(ctx, p.ID); !errors.Is(err, tide.ErrNotFound) {
+		t.Fatalf("job Get of approval ID: %v", err)
+	}
+	if _, err := e.approvals.ByKey(ctx, "nope"); !errors.Is(err, tide.ErrNotFound) {
+		t.Fatalf("ByKey of a missing key: %v", err)
+	}
+	// Without a key every Start creates a process, keyed by its ID.
+	a, b := e.startApproval(""), e.startApproval("")
+	if a.ID == b.ID || a.Key != a.ID {
+		t.Fatalf("keyless starts %q %q key %q", a.ID, b.ID, a.Key)
+	}
+	// A caller-supplied ID and deadline.
+	at := e.clock.Now().Add(5 * time.Minute)
+	c, err := e.approvals.Start(ctx, tide.Start[Approval]{ID: "custom-id", Deadline: at})
+	if err != nil || c.ID != "custom-id" || !c.Deadline.Equal(at) {
+		t.Fatalf("custom start %+v, %v", c, err)
+	}
+	if _, err := e.jobs.Start(ctx, tide.Start[Job]{Deadline: at}); !errors.Is(err, tide.ErrInvalid) {
+		t.Fatalf("deadline in a state without deadline event: %v", err)
+	}
+}
+
+func testSignals(t *testing.T, e *env) {
+	ctx := t.Context()
+	p := e.startApproval("")
+	p, err := e.approvals.Fire(ctx, p.ID, "remind", tide.Change[Approval]{Deadline: e.clock.Now().Add(10 * time.Minute)})
+	if err != nil || p.Version != 2 || p.Event != "remind" || !p.Deadline.Equal(e.clock.Now().Add(10*time.Minute)) {
+		t.Fatalf("remind = %+v, %v", p, err)
+	}
+	p, err = e.approvals.Fire(ctx, p.ID, "approve", tide.Change[Approval]{
+		Update: func(a *Approval) error { a.Approver = "bob"; return nil },
+		Result: map[string]string{"by": "bob"},
+		Reason: "looks good",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantState(t, p, "approved")
+	if !p.Finished() || p.Data.Approver != "bob" || string(p.Result) != `{"by":"bob"}` || p.Reason != "looks good" ||
+		!p.Deadline.IsZero() || !p.Ended.Equal(e.clock.Now()) {
+		t.Fatalf("approved %+v", p)
+	}
+	// The same decision again is a duplicate and changes nothing.
+	dup, err := e.approvals.Fire(ctx, p.ID, "approve", tide.Change[Approval]{Update: func(a *Approval) error { a.Approver = "carol"; return nil }})
+	wantErr(t, err, tide.ErrDuplicate)
+	if dup.Version != p.Version || dup.Data.Approver != "bob" {
+		t.Fatalf("duplicate changed the process: %+v", dup)
+	}
+	// Another decision after the end is refused with the outcome.
+	late, err := e.approvals.Fire(ctx, p.ID, "reject", tide.Change[Approval]{})
+	wantErr(t, err, tide.ErrFinished)
+	wantState(t, late, "approved")
+
+	// The reason defaults to the event, and Update errors abort.
+	q := e.startApproval("")
+	boom := errors.New("boom")
+	if _, err := e.approvals.Fire(ctx, q.ID, "reject", tide.Change[Approval]{Update: func(*Approval) error { return boom }}); !errors.Is(err, boom) {
+		t.Fatalf("update error: %v", err)
+	}
+	q, err = e.approvals.Fire(ctx, q.ID, "reject", tide.Change[Approval]{})
+	if err != nil || q.Reason != "reject" || q.Version != 2 {
+		t.Fatalf("reject = %+v, %v", q, err)
+	}
+	// A deadline for a final state is invalid.
+	r := e.startApproval("")
+	if _, err := e.approvals.Fire(ctx, r.ID, "approve", tide.Change[Approval]{Deadline: e.clock.Now()}); !errors.Is(err, tide.ErrInvalid) {
+		t.Fatalf("final deadline: %v", err)
+	}
+	// Unknown events, deadline events and claim events cannot be fired.
+	for _, name := range []string{"nope", "expire"} {
+		if _, err := e.approvals.Fire(ctx, r.ID, name, tide.Change[Approval]{}); !errors.Is(err, tide.ErrInvalid) {
+			t.Fatalf("Fire(%s): %v", name, err)
+		}
+	}
+	j := e.startJob("")
+	if _, err := e.jobs.Fire(ctx, j.ID, "start", tide.Change[Job]{}); !errors.Is(err, tide.ErrInvalid) {
+		t.Fatalf("Fire(claim): %v", err)
+	}
+	// An event the state does not allow.
+	if _, err := e.jobs.Fire(ctx, j.ID, "confirm", tide.Change[Job]{}); !errors.Is(err, tide.ErrTransition) {
+		t.Fatalf("confirm from queued: %v", err)
+	}
+	if _, err := e.approvals.Fire(ctx, "missing", "approve", tide.Change[Approval]{}); !errors.Is(err, tide.ErrNotFound) {
+		t.Fatalf("missing process: %v", err)
+	}
+}
+
+func testVersion(t *testing.T, e *env) {
+	ctx := t.Context()
+	p := e.startApproval("")
+	if _, err := e.approvals.Fire(ctx, p.ID, "remind", tide.Change[Approval]{Version: p.Version + 1}); !errors.Is(err, tide.ErrConflict) {
+		t.Fatalf("wrong version: %v", err)
+	}
+	p, err := e.approvals.Fire(ctx, p.ID, "remind", tide.Change[Approval]{Version: p.Version})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.approvals.Cancel(ctx, p.ID, tide.Change[Approval]{Version: 1}); !errors.Is(err, tide.ErrConflict) {
+		t.Fatalf("cancel with wrong version: %v", err)
+	}
+}
+
+func testDeadline(t *testing.T, e *env) {
+	ctx := t.Context()
+	p := e.startApproval("")
+	e.clock.Advance(59 * time.Minute)
+	if n := e.sweep(); n != 0 {
+		t.Fatalf("swept %d before the deadline", n)
+	}
+	e.clock.Advance(time.Minute)
+	if n := e.sweep(); n != 1 {
+		t.Fatalf("swept %d at the deadline", n)
+	}
+	p, err := e.approvals.Get(ctx, p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantState(t, p, "expired")
+	if p.Event != "expire" || p.Reason != "expire" {
+		t.Fatalf("expired %+v", p)
+	}
+	// The decision that arrives late loses.
+	late, err := e.approvals.Fire(ctx, p.ID, "approve", tide.Change[Approval]{})
+	wantErr(t, err, tide.ErrFinished)
+	wantState(t, late, "expired")
+	if n := e.sweep(); n != 0 {
+		t.Fatalf("swept %d again", n)
+	}
+	// More due processes than one batch.
+	for range 5 {
+		e.startApproval("")
+	}
+	e.clock.Advance(2 * time.Hour)
+	if n := e.sweep(); n != 5 {
+		t.Fatalf("swept %d of 5", n)
+	}
+}
+
+func testSignalBeatsDeadline(t *testing.T, e *env) {
+	ctx := t.Context()
+	p := e.startApproval("")
+	e.clock.Advance(30 * time.Minute)
+	if _, err := e.approvals.Fire(ctx, p.ID, "approve", tide.Change[Approval]{}); err != nil {
+		t.Fatal(err)
+	}
+	e.clock.Advance(time.Hour)
+	if n := e.sweep(); n != 0 {
+		t.Fatalf("swept %d after the decision", n)
+	}
+	got, _ := e.approvals.Get(ctx, p.ID)
+	wantState(t, got, "approved")
+}
+
+func testConcurrentSignals(t *testing.T, e *env) {
+	ctx := t.Context()
+	p := e.startApproval("")
+	const n = 8
+	var wg sync.WaitGroup
+	var applied, duplicate atomic.Int32
+	errs := make(chan error, n)
+	for i := range n {
+		wg.Go(func() {
+			_, err := e.approvals.Fire(ctx, p.ID, "approve", tide.Change[Approval]{
+				Update: func(a *Approval) error { a.Approver = fmt.Sprint("approver-", i); return nil },
+			})
+			switch {
+			case err == nil:
+				applied.Add(1)
+			case errors.Is(err, tide.ErrDuplicate):
+				duplicate.Add(1)
+			default:
+				errs <- err
+			}
+		})
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+	if applied.Load() != 1 || duplicate.Load() != n-1 {
+		t.Fatalf("%d applied, %d duplicates", applied.Load(), duplicate.Load())
+	}
+	got, _ := e.approvals.Get(ctx, p.ID)
+	if got.Version != 2 {
+		t.Fatalf("version %d after one transition", got.Version)
+	}
+}
+
+func testConcurrentSignalAndDeadline(t *testing.T, e *env) {
+	ctx := t.Context()
+	const n = 6
+	ids := make([]string, n)
+	for i := range ids {
+		ids[i] = e.startApproval("").ID
+	}
+	e.clock.Advance(time.Hour)
+	var wg sync.WaitGroup
+	var approved atomic.Int32
+	wg.Go(func() {
+		if _, err := e.engine.Sweep(ctx); err != nil {
+			t.Error(err)
+		}
+	})
+	for _, id := range ids {
+		wg.Go(func() {
+			_, err := e.approvals.Fire(ctx, id, "approve", tide.Change[Approval]{})
+			switch {
+			case err == nil:
+				approved.Add(1)
+			case !errors.Is(err, tide.ErrFinished):
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	e.sweep()
+	expired := 0
+	for _, id := range ids {
+		p, err := e.approvals.Get(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p.Version != 2 {
+			t.Fatalf("%s has version %d: two transitions applied", id, p.Version)
+		}
+		if p.State == "expired" {
+			expired++
+		}
+	}
+	if expired+int(approved.Load()) != n {
+		t.Fatalf("%d expired and %d approved of %d", expired, approved.Load(), n)
+	}
+}
+
+func testLease(t *testing.T, e *env) {
+	ctx := t.Context()
+	j := e.startJob("")
+	if _, err := e.jobs.Claim(ctx, j.ID, "succeed", "w1", time.Minute); !errors.Is(err, tide.ErrInvalid) {
+		t.Fatalf("claim with a non-claim event: %v", err)
+	}
+	if _, err := e.jobs.Claim(ctx, j.ID, "start", "", time.Minute); !errors.Is(err, tide.ErrInvalid) {
+		t.Fatalf("claim without owner: %v", err)
+	}
+	if _, err := e.jobs.Claim(ctx, j.ID, "start", "w1", 0); !errors.Is(err, tide.ErrInvalid) {
+		t.Fatalf("claim without ttl: %v", err)
+	}
+	p, err := e.jobs.Claim(ctx, j.ID, "start", "w1", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantState(t, p, "running")
+	if p.Lease.Owner != "w1" || p.Lease.Generation != 1 || p.Attempts != 1 || !p.Lease.Expires.Equal(e.clock.Now().Add(time.Minute)) {
+		t.Fatalf("claimed %+v", p)
+	}
+	if !p.Lease.Held(e.clock.Now()) {
+		t.Fatal("lease not held")
+	}
+	// The same owner retrying gets its lease back; another owner is refused.
+	again, err := e.jobs.Claim(ctx, j.ID, "start", "w1", time.Minute)
+	wantErr(t, err, tide.ErrDuplicate)
+	if again.Lease != p.Lease {
+		t.Fatalf("retried claim %+v", again.Lease)
+	}
+	if _, err := e.jobs.Claim(ctx, j.ID, "start", "w2", time.Minute); !errors.Is(err, tide.ErrLeased) {
+		t.Fatalf("claim by another owner: %v", err)
+	}
+	e.clock.Advance(50 * time.Second)
+	p, err = e.jobs.Heartbeat(ctx, j.ID, p.Lease, time.Minute)
+	if err != nil || !p.Lease.Expires.Equal(e.clock.Now().Add(time.Minute)) {
+		t.Fatalf("heartbeat %+v, %v", p.Lease, err)
+	}
+	if _, err := e.jobs.Heartbeat(ctx, j.ID, p.Lease, 0); !errors.Is(err, tide.ErrInvalid) {
+		t.Fatalf("heartbeat without ttl: %v", err)
+	}
+	e.clock.Advance(50 * time.Second)
+	if n := e.sweep(); n != 0 {
+		t.Fatalf("swept %d with a renewed lease", n)
+	}
+	p, err = e.jobs.Report(ctx, j.ID, p.Lease, tide.Report{Progress: map[string]int{"done": 3}, ExternalID: "ext-1", Checkpoint: "submitted"})
+	if err != nil || string(p.Progress) != `{"done":3}` || p.ExternalID != "ext-1" || p.Checkpoint != "submitted" {
+		t.Fatalf("report %+v, %v", p, err)
+	}
+	if _, err := e.jobs.Report(ctx, j.ID, tide.Lease{}, tide.Report{Checkpoint: "x"}); !errors.Is(err, tide.ErrStaleLease) {
+		t.Fatalf("report without the lease: %v", err)
+	}
+	if _, err := e.jobs.Fire(ctx, j.ID, "succeed", tide.Change[Job]{Lease: tide.Lease{Owner: "w2", Generation: p.Lease.Generation}}); !errors.Is(err, tide.ErrStaleLease) {
+		t.Fatalf("result from another owner: %v", err)
+	}
+	done, err := e.jobs.Fire(ctx, j.ID, "succeed", tide.Change[Job]{Lease: p.Lease, Result: "ok"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantState(t, done, "succeeded")
+	if done.Lease.Owner != "" || done.Lease.Generation != 1 || string(done.Result) != `"ok"` {
+		t.Fatalf("succeeded %+v", done)
+	}
+	// The same result again is a duplicate; a heartbeat is stale.
+	if _, err := e.jobs.Fire(ctx, j.ID, "succeed", tide.Change[Job]{Lease: p.Lease, Result: "again"}); !errors.Is(err, tide.ErrDuplicate) {
+		t.Fatalf("duplicate result: %v", err)
+	}
+	if _, err := e.jobs.Heartbeat(ctx, j.ID, p.Lease, time.Minute); !errors.Is(err, tide.ErrStaleLease) {
+		t.Fatalf("heartbeat after the end: %v", err)
+	}
+	if _, err := e.jobs.Report(ctx, j.ID, p.Lease, tide.Report{}); !errors.Is(err, tide.ErrFinished) {
+		t.Fatalf("report after the end: %v", err)
+	}
+	if _, err := e.jobs.Claim(ctx, j.ID, "start", "w3", time.Minute); !errors.Is(err, tide.ErrFinished) {
+		t.Fatalf("claim after the end: %v", err)
+	}
+	// Report on a process nobody holds needs no lease.
+	q := e.startJob("")
+	if _, err := e.jobs.Report(ctx, q.ID, tide.Lease{}, tide.Report{Checkpoint: "queued"}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func testStaleLease(t *testing.T, e *env) {
+	ctx := t.Context()
+	j := e.startJob("")
+	first, err := e.jobs.Claim(ctx, j.ID, "start", "w1", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.clock.Advance(2 * time.Minute)
+	if n := e.sweep(); n != 1 { // retry: back to queued
+		t.Fatalf("swept %d", n)
+	}
+	second, err := e.jobs.Claim(ctx, j.ID, "start", "w2", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.Lease.Generation != 2 || second.Attempts != 2 {
+		t.Fatalf("second claim %+v", second)
+	}
+	// The first executor wakes up late: everything it sends is refused.
+	if _, err := e.jobs.Fire(ctx, j.ID, "fail", tide.Change[Job]{Lease: first.Lease, Result: "late"}); !errors.Is(err, tide.ErrStaleLease) {
+		t.Fatalf("stale result: %v", err)
+	}
+	if _, err := e.jobs.Heartbeat(ctx, j.ID, first.Lease, time.Minute); !errors.Is(err, tide.ErrStaleLease) {
+		t.Fatalf("stale heartbeat: %v", err)
+	}
+	if _, err := e.jobs.Report(ctx, j.ID, first.Lease, tide.Report{Progress: 1}); !errors.Is(err, tide.ErrStaleLease) {
+		t.Fatalf("stale report: %v", err)
+	}
+	p, err := e.jobs.Fire(ctx, j.ID, "succeed", tide.Change[Job]{Lease: second.Lease, Result: "fresh"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// After the end the stale result is still refused, and the result stays.
+	if _, err := e.jobs.Fire(ctx, j.ID, "fail", tide.Change[Job]{Lease: first.Lease}); !errors.Is(err, tide.ErrStaleLease) {
+		t.Fatalf("stale result after the end: %v", err)
+	}
+	got, _ := e.jobs.Get(ctx, j.ID)
+	if got.State != "succeeded" || string(got.Result) != `"fresh"` || got.Version != p.Version {
+		t.Fatalf("final %+v", got)
+	}
+}
+
+func testReconcile(t *testing.T, e *env) {
+	ctx := t.Context()
+	j := e.startJob("")
+	for attempt := 1; attempt <= 2; attempt++ {
+		p, err := e.jobs.Claim(ctx, j.ID, "start", "w1", time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p.Attempts != attempt {
+			t.Fatalf("attempt %d, want %d", p.Attempts, attempt)
+		}
+		// The executor records the external request before making it,
+		// then crashes after the external system completed it.
+		if _, err := e.jobs.Report(ctx, j.ID, p.Lease, tide.Report{ExternalID: fmt.Sprint("ext-", attempt), Checkpoint: "submitted"}); err != nil {
+			t.Fatal(err)
+		}
+		e.clock.Advance(time.Minute)
+		if n := e.sweep(); n != 1 {
+			t.Fatalf("swept %d", n)
+		}
+	}
+	p, err := e.jobs.Get(ctx, j.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantState(t, p, "unknown")
+	if p.Event != "lost" || p.ExternalID != "ext-2" || p.Checkpoint != "submitted" || p.Lease.Owner != "" || p.Finished() {
+		t.Fatalf("unknown %+v", p)
+	}
+	// Nothing executes it again.
+	if _, err := e.jobs.ClaimNext(ctx, "start", "w9", time.Minute); !errors.Is(err, tide.ErrNoWork) {
+		t.Fatalf("ClaimNext found a process to reconcile: %v", err)
+	}
+	if _, err := e.jobs.Claim(ctx, j.ID, "start", "w9", time.Minute); !errors.Is(err, tide.ErrTransition) {
+		t.Fatalf("claim of a process to reconcile: %v", err)
+	}
+	e.clock.Advance(time.Hour)
+	if n := e.sweep(); n != 0 {
+		t.Fatalf("swept %d in reconcile", n)
+	}
+	page, err := e.jobs.List(ctx, tide.Query{States: []tide.State{"unknown"}})
+	if err != nil || len(page.Items) != 1 {
+		t.Fatalf("list unknown %+v, %v", page, err)
+	}
+	// The application looks the external request up and resolves it.
+	p, err = e.jobs.Fire(ctx, j.ID, "confirm", tide.Change[Job]{Result: map[string]string{"external": p.ExternalID}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantState(t, p, "succeeded")
+	// Or routes it to manual review.
+	k := e.startJob("")
+	kp, _ := e.jobs.Claim(ctx, k.ID, "start", "w1", time.Minute)
+	e.clock.Advance(time.Minute)
+	e.sweep()
+	e.jobs.Claim(ctx, k.ID, "start", "w1", time.Minute)
+	e.clock.Advance(time.Minute)
+	e.sweep()
+	r, err := e.jobs.Fire(ctx, k.ID, "escalate", tide.Change[Job]{Reason: "needs a human"})
+	if err != nil || r.State != "review" || r.Reason != "needs a human" || r.Lease.Generation != kp.Lease.Generation+1 {
+		t.Fatalf("escalate %+v, %v", r, err)
+	}
+}
+
+func testCancel(t *testing.T, e *env) {
+	ctx := t.Context()
+	j := e.startJob("")
+	p, err := e.jobs.Claim(ctx, j.ID, "start", "w1", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := e.jobs.Cancel(ctx, j.ID, tide.Change[Job]{Reason: "user canceled"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.State != "canceled" || c.Event != tide.CancelEvent || c.Reason != "user canceled" || c.Lease.Owner != "" || !c.Finished() {
+		t.Fatalf("canceled %+v", c)
+	}
+	// The executor's late result does not reopen it.
+	late, err := e.jobs.Fire(ctx, j.ID, "succeed", tide.Change[Job]{Lease: p.Lease, Result: "done"})
+	wantErr(t, err, tide.ErrFinished)
+	if late.State != "canceled" || late.Result != nil {
+		t.Fatalf("after late result %+v", late)
+	}
+	if _, err := e.jobs.Heartbeat(ctx, j.ID, p.Lease, time.Minute); !errors.Is(err, tide.ErrStaleLease) {
+		t.Fatalf("heartbeat after cancel: %v", err)
+	}
+	if _, err := e.jobs.Cancel(ctx, j.ID, tide.Change[Job]{}); !errors.Is(err, tide.ErrDuplicate) {
+		t.Fatalf("second cancel: %v", err)
+	}
+	e.clock.Advance(time.Hour)
+	if n := e.sweep(); n != 0 {
+		t.Fatalf("swept %d canceled", n)
+	}
+	a := e.startApproval("")
+	if _, err := e.approvals.Fire(ctx, a.ID, "approve", tide.Change[Approval]{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.approvals.Cancel(ctx, a.ID, tide.Change[Approval]{}); !errors.Is(err, tide.ErrFinished) {
+		t.Fatalf("cancel after approve: %v", err)
+	}
+}
+
+func testClaimNext(t *testing.T, e *env) {
+	ctx := t.Context()
+	if _, err := e.jobs.ClaimNext(ctx, "start", "w1", time.Minute); !errors.Is(err, tide.ErrNoWork) {
+		t.Fatalf("empty: %v", err)
+	}
+	if _, err := e.jobs.ClaimNext(ctx, "nope", "w1", time.Minute); !errors.Is(err, tide.ErrInvalid) {
+		t.Fatalf("unknown event: %v", err)
+	}
+	a := e.startJob("a")
+	e.clock.Advance(time.Millisecond)
+	b := e.startJob("b")
+	p, err := e.jobs.ClaimNext(ctx, "start", "w1", time.Minute)
+	if err != nil || p.ID != a.ID {
+		t.Fatalf("first claim %v, %v; want %s", p.ID, err, a.ID)
+	}
+	p, err = e.jobs.ClaimNext(ctx, "start", "w2", time.Minute)
+	if err != nil || p.ID != b.ID {
+		t.Fatalf("second claim %v, %v; want %s", p.ID, err, b.ID)
+	}
+	if _, err := e.jobs.ClaimNext(ctx, "start", "w3", time.Minute); !errors.Is(err, tide.ErrNoWork) {
+		t.Fatalf("all claimed: %v", err)
+	}
+}
+
+func testConcurrentClaimNext(t *testing.T, e *env) {
+	ctx := t.Context()
+	const n = 6
+	for range n {
+		e.startJob("")
+	}
+	var mu sync.Mutex
+	seen := map[string]bool{}
+	var wg sync.WaitGroup
+	for i := range n + 2 {
+		wg.Go(func() {
+			p, err := e.jobs.ClaimNext(ctx, "start", fmt.Sprint("w", i), time.Minute)
+			if errors.Is(err, tide.ErrNoWork) {
+				return
+			}
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if seen[p.ID] {
+				t.Errorf("%s claimed twice", p.ID)
+			}
+			seen[p.ID] = true
+		})
+	}
+	wg.Wait()
+	// Claims that lost a race may come back empty; the rest are still there.
+	for {
+		p, err := e.jobs.ClaimNext(ctx, "start", "late", time.Minute)
+		if errors.Is(err, tide.ErrNoWork) {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		seen[p.ID] = true
+	}
+	if len(seen) != n {
+		t.Fatalf("claimed %d of %d", len(seen), n)
+	}
+}
+
+func testList(t *testing.T, e *env) {
+	ctx := t.Context()
+	var ids []string
+	for i := range 7 {
+		p, err := e.approvals.Start(ctx, tide.Start[Approval]{Subject: []string{"alice", "bob"}[i%2]})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, p.ID)
+		e.clock.Advance(time.Millisecond)
+	}
+	e.startJob("")
+	if _, err := e.approvals.Fire(ctx, ids[2], "approve", tide.Change[Approval]{}); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	q := tide.Query{States: []tide.State{"pending"}, Limit: 2}
+	for {
+		page, err := e.approvals.List(ctx, q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, p := range page.Items {
+			got = append(got, p.ID)
+		}
+		if page.Next == "" {
+			break
+		}
+		q.After = page.Next
+	}
+	want := slices.Delete(slices.Clone(ids), 2, 3)
+	if !slices.Equal(got, want) {
+		t.Fatalf("pending pages %v, want %v", got, want)
+	}
+	page, err := e.approvals.List(ctx, tide.Query{Subject: "alice"})
+	if err != nil || len(page.Items) != 4 || page.Next != "" {
+		t.Fatalf("alice's %d, next %q, %v", len(page.Items), page.Next, err)
+	}
+	page, err = e.approvals.List(ctx, tide.Query{Subject: "alice", States: []tide.State{"pending"}})
+	if err != nil || len(page.Items) != 3 {
+		t.Fatalf("alice's pending %d, %v", len(page.Items), err)
+	}
+	all, err := e.approvals.List(ctx, tide.Query{})
+	if err != nil || len(all.Items) != 7 {
+		t.Fatalf("all %d, %v", len(all.Items), err)
+	}
+	for _, bad := range []tide.Query{{Limit: -1}, {Limit: 1001}, {After: "!!"}} {
+		if _, err := e.approvals.List(ctx, bad); !errors.Is(err, tide.ErrInvalid) {
+			t.Fatalf("List(%+v): %v", bad, err)
+		}
+	}
+}
+
+func testHooks(t *testing.T, e *env) {
+	ctx := t.Context()
+	engine, err := tide.New(e.store, tide.Config{Now: e.clock.Now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var entered []tide.State
+	var mu sync.Mutex
+	fail := false
+	spec := ApprovalSpec()
+	spec.Kind = "hooked"
+	spec.OnEnter = func(ctx context.Context, p tide.Process[Approval]) ([]dove.Message, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if fail {
+			return nil, errors.New("hook failed")
+		}
+		entered = append(entered, p.State)
+		if p.State == "approved" {
+			return []dove.Message{{Topic: "dispatch", Key: p.ID}}, nil
+		}
+		return nil, nil
+	}
+	kind := tide.MustRegister(engine, spec)
+	p, err := kind.Start(ctx, tide.Start[Approval]{Messages: []dove.Message{{Topic: "created"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	fail = true
+	mu.Unlock()
+	if _, err := kind.Fire(ctx, p.ID, "approve", tide.Change[Approval]{}); err == nil {
+		t.Fatal("hook error did not abort")
+	}
+	got, _ := kind.Get(ctx, p.ID)
+	wantState(t, got, "pending")
+	mu.Lock()
+	fail = false
+	mu.Unlock()
+	if _, err := kind.Fire(ctx, p.ID, "approve", tide.Change[Approval]{Messages: []dove.Message{{Topic: "audit"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(entered, []tide.State{"pending", "approved"}) {
+		t.Fatalf("entered %v", entered)
+	}
+	if e.h.Staged != nil {
+		var topics []string
+		for _, m := range e.h.Staged(t, e.store) {
+			topics = append(topics, m.Topic)
+		}
+		if !slices.Equal(topics, []string{"created", "audit", "dispatch"}) {
+			t.Fatalf("staged %v", topics)
+		}
+	}
+	if e.observed.Load() != 0 {
+		t.Fatalf("the suite engine observed %d transitions of another engine", e.observed.Load())
+	}
+}
+
+func testRestart(t *testing.T, e *env) {
+	ctx := t.Context()
+	p := e.startApproval("waiting")
+	j := e.startJob("")
+	if _, err := e.jobs.Claim(ctx, j.ID, "start", "w1", time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if e.observed.Load() != 3 {
+		t.Fatalf("observed %d transitions", e.observed.Load())
+	}
+	// The program stops; a new one opens the same data and registers the
+	// same kinds.
+	s := e.store
+	if e.h.Reopen != nil {
+		s = e.h.Reopen(t, e.store)
+	}
+	e.open(s)
+	got, err := e.approvals.ByKey(ctx, "waiting")
+	if err != nil || got.ID != p.ID || got.State != "pending" {
+		t.Fatalf("after restart %+v, %v", got, err)
+	}
+	e.clock.Advance(2 * time.Hour)
+	if n := e.sweep(); n != 2 {
+		t.Fatalf("restarted engine swept %d of 2", n)
+	}
+	got, _ = e.approvals.Get(ctx, p.ID)
+	wantState(t, got, "expired")
+	job, _ := e.jobs.Get(ctx, j.ID)
+	wantState(t, job, "queued")
+	// An engine without kinds sweeps nothing.
+	empty, err := tide.New(s, tide.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, err := empty.Sweep(ctx); n != 0 || err != nil {
+		t.Fatalf("empty engine swept %d, %v", n, err)
+	}
+}
