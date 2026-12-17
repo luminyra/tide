@@ -138,7 +138,8 @@ func testTransactions(t *testing.T, d database) {
 		t.Fatal(err)
 	}
 	var observed atomic.Int32
-	engine, err := tide.New(f.store, tide.Config{Observe: func(context.Context, tide.Transition) { observed.Add(1) }})
+	clock := tidetest.NewClock()
+	engine, err := tide.New(f.store, tide.Config{Now: clock.Now, Observe: func(context.Context, tide.Transition) { observed.Add(1) }})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -236,7 +237,6 @@ func testTransactions(t *testing.T, d database) {
 		t.Fatalf("staged %d", n)
 	}
 	// The deadline is stored and swept as in any other transaction.
-	clock := tidetest.NewClock()
 	later, err := tide.New(f.store, tide.Config{Now: func() time.Time { return clock.Now().Add(48 * time.Hour) }})
 	if err != nil {
 		t.Fatal(err)
