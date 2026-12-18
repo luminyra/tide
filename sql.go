@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -62,12 +61,12 @@ func NewSQLStore(db *cask.DB, cfg SQLConfig) (*SQLStore, error) {
 		return nil, invalid("nil cask DB")
 	}
 	s := &SQLStore{db: db, outbox: cfg.Outbox, table: cfg.Table, cols: columns}
-	switch name := db.Dialect().Name(); name {
-	case "postgresql":
+	switch d := db.Dialect(); {
+	case d.Is(cask.Postgres):
 		s.postgres = true
-	case "sqlite":
+	case d.Is(cask.SQLite):
 	default:
-		return nil, invalid("unsupported dialect %q", name)
+		return nil, invalid("unsupported dialect %q", d.Name())
 	}
 	if s.table == "" {
 		s.table = "tide_process"
@@ -143,58 +142,11 @@ func (s *SQLStore) Schema() []string {
 	return stmts
 }
 
-// rebind turns ? placeholders into $n on PostgreSQL. tide's statements hold
-// no other question marks.
-func (s *SQLStore) rebind(query string) string {
-	if !s.postgres {
-		return query
-	}
-	var b strings.Builder
-	n := 0
-	for _, c := range query {
-		if c == '?' {
-			n++
-			b.WriteByte('$')
-			b.WriteString(strconv.Itoa(n))
-			continue
-		}
-		b.WriteRune(c)
-	}
-	return b.String()
-}
-
-func (s *SQLStore) timeArg(t time.Time) any {
-	if t.IsZero() {
-		return nil
-	}
-	if s.postgres {
-		return t.UTC()
-	}
-	return t.UnixMicro()
-}
-
 func jsonArg(b []byte) any {
 	if b == nil {
 		return nil
 	}
 	return string(b)
-}
-
-// dbTime scans a TIMESTAMPTZ or a SQLite integer of microseconds.
-type dbTime struct{ t *time.Time }
-
-func (d dbTime) Scan(src any) error {
-	switch v := src.(type) {
-	case nil:
-		*d.t = time.Time{}
-	case time.Time:
-		*d.t = v.UTC()
-	case int64:
-		*d.t = time.UnixMicro(v).UTC()
-	default:
-		return fmt.Errorf("tide: cannot scan %T into a time", src)
-	}
-	return nil
 }
 
 type rowScanner interface{ Scan(dest ...any) error }
@@ -204,9 +156,9 @@ func scanRecord(row rowScanner) (record, error) {
 	var state string
 	var tags []byte
 	err := row.Scan(&r.ID, &r.Kind, &r.Key, &r.Subject, &state, &r.Event, &r.Version, &r.Data,
-		dbTime{&r.Deadline}, &r.LeaseOwner, &r.LeaseGeneration, dbTime{&r.LeaseExpires}, &r.Attempts,
+		cask.ScanTime(&r.Deadline), &r.LeaseOwner, &r.LeaseGeneration, cask.ScanTime(&r.LeaseExpires), &r.Attempts,
 		&r.Progress, &r.ExternalID, &r.Checkpoint, &r.Result, &r.Reason,
-		dbTime{&r.Created}, dbTime{&r.Updated}, dbTime{&r.Ended}, &tags)
+		cask.ScanTime(&r.Created), cask.ScanTime(&r.Updated), cask.ScanTime(&r.Ended), &tags)
 	r.State = State(state)
 	if err == nil && len(tags) != 0 {
 		if jerr := json.Unmarshal(tags, &r.Labels); jerr != nil {
@@ -258,7 +210,7 @@ func (s *SQLStore) tx(ctx context.Context, fn func(context.Context, writer) erro
 }
 
 func (s *SQLStore) one(ctx context.Context, q cask.Querier, notFoundErr error, query string, args ...any) (record, error) {
-	r, err := scanRecord(q.QueryRowContext(ctx, s.rebind(query), args...))
+	r, err := scanRecord(q.QueryRowContext(ctx, s.db.Dialect().Rebind(query), args...))
 	if errors.Is(err, sql.ErrNoRows) {
 		return record{}, notFoundErr
 	}
@@ -306,7 +258,7 @@ func (s *SQLStore) list(ctx context.Context, kind string, q Query, after string,
 }
 
 func (s *SQLStore) many(ctx context.Context, q cask.Querier, query string, args ...any) ([]record, error) {
-	rows, err := q.QueryContext(ctx, s.rebind(query), args...)
+	rows, err := q.QueryContext(ctx, s.db.Dialect().Rebind(query), args...)
 	if err != nil {
 		return nil, errs.Wrap(err, "tide: list processes")
 	}
@@ -342,14 +294,14 @@ func (s *SQLStore) due(ctx context.Context, now time.Time, targets []target, lim
 		var conds []string
 		if len(t.deadline) != 0 {
 			conds = append(conds, "(deadline <= ? AND state IN ("+placeholders(len(t.deadline))+"))")
-			args = append(args, s.timeArg(now))
+			args = append(args, s.db.Dialect().TimeArg(now))
 			for _, st := range t.deadline {
 				args = append(args, string(st))
 			}
 		}
 		if len(t.expiry) != 0 {
 			conds = append(conds, "(lease_expires <= ? AND state IN ("+placeholders(len(t.expiry))+"))")
-			args = append(args, s.timeArg(now))
+			args = append(args, s.db.Dialect().TimeArg(now))
 			for _, st := range t.expiry {
 				args = append(args, string(st))
 			}
@@ -358,7 +310,7 @@ func (s *SQLStore) due(ctx context.Context, now time.Time, targets []target, lim
 	}
 	b.WriteString(") ORDER BY id LIMIT ?")
 	args = append(args, limit)
-	rows, err := s.querier(ctx).QueryContext(ctx, s.rebind(b.String()), args...)
+	rows, err := s.querier(ctx).QueryContext(ctx, s.db.Dialect().Rebind(b.String()), args...)
 	if err != nil {
 		return nil, errs.Wrap(err, "tide: find due processes")
 	}
@@ -400,12 +352,12 @@ func (w *sqlTx) lock(ctx context.Context, kind, id string) (record, error) {
 
 func (w *sqlTx) insert(ctx context.Context, r record) (record, bool, error) {
 	s := w.s
-	res, err := w.tx.ExecContext(ctx, s.rebind("INSERT INTO "+s.table+" ("+s.cols+") VALUES ("+placeholders(21)+
+	res, err := w.tx.ExecContext(ctx, s.db.Dialect().Rebind("INSERT INTO "+s.table+" ("+s.cols+") VALUES ("+placeholders(21)+
 		", "+s.jsonParam()+") ON CONFLICT (kind, idempotency_key) DO NOTHING"),
 		r.ID, r.Kind, r.Key, r.Subject, string(r.State), r.Event, r.Version, string(r.Data),
-		s.timeArg(r.Deadline), r.LeaseOwner, r.LeaseGeneration, s.timeArg(r.LeaseExpires), r.Attempts,
+		s.db.Dialect().TimeArg(r.Deadline), r.LeaseOwner, r.LeaseGeneration, s.db.Dialect().TimeArg(r.LeaseExpires), r.Attempts,
 		jsonArg(r.Progress), r.ExternalID, r.Checkpoint, jsonArg(r.Result), r.Reason,
-		s.timeArg(r.Created), s.timeArg(r.Updated), s.timeArg(r.Ended), labelsArg(r.Labels))
+		s.db.Dialect().TimeArg(r.Created), s.db.Dialect().TimeArg(r.Updated), s.db.Dialect().TimeArg(r.Ended), labelsArg(r.Labels))
 	if err != nil {
 		return record{}, false, errs.Wrap(err, "tide: insert process")
 	}
@@ -424,13 +376,13 @@ func (w *sqlTx) insert(ctx context.Context, r record) (record, bool, error) {
 
 func (w *sqlTx) update(ctx context.Context, r record, prev int64) error {
 	s := w.s
-	res, err := w.tx.ExecContext(ctx, s.rebind("UPDATE "+s.table+" SET state = ?, event = ?, version = ?, data = ?, "+
+	res, err := w.tx.ExecContext(ctx, s.db.Dialect().Rebind("UPDATE "+s.table+" SET state = ?, event = ?, version = ?, data = ?, "+
 		"deadline = ?, lease_owner = ?, lease_generation = ?, lease_expires = ?, attempts = ?, progress = ?, "+
 		"external_id = ?, checkpoint = ?, result = ?, reason = ?, updated_at = ?, ended_at = ?, labels = "+s.jsonParam()+" "+
 		"WHERE id = ? AND version = ?"),
-		string(r.State), r.Event, r.Version, string(r.Data), s.timeArg(r.Deadline), r.LeaseOwner,
-		r.LeaseGeneration, s.timeArg(r.LeaseExpires), r.Attempts, jsonArg(r.Progress), r.ExternalID,
-		r.Checkpoint, jsonArg(r.Result), r.Reason, s.timeArg(r.Updated), s.timeArg(r.Ended), labelsArg(r.Labels), r.ID, prev)
+		string(r.State), r.Event, r.Version, string(r.Data), s.db.Dialect().TimeArg(r.Deadline), r.LeaseOwner,
+		r.LeaseGeneration, s.db.Dialect().TimeArg(r.LeaseExpires), r.Attempts, jsonArg(r.Progress), r.ExternalID,
+		r.Checkpoint, jsonArg(r.Result), r.Reason, s.db.Dialect().TimeArg(r.Updated), s.db.Dialect().TimeArg(r.Ended), labelsArg(r.Labels), r.ID, prev)
 	if err != nil {
 		return errs.Wrap(err, "tide: update process")
 	}
@@ -462,7 +414,7 @@ func (s *SQLStore) claimable(kind string, states []State, now time.Time, sel sel
 		args = append(args, string(st))
 	}
 	b.WriteString(" AND (lease_owner = '' OR lease_expires <= ?)")
-	args = append(args, s.timeArg(now))
+	args = append(args, s.db.Dialect().TimeArg(now))
 	if len(sel.subjects) != 0 {
 		b.WriteString(" AND subject IN (" + placeholders(len(sel.subjects)) + ")")
 		for _, sub := range sel.subjects {
@@ -487,7 +439,7 @@ func (s *SQLStore) claimable(kind string, states []State, now time.Time, sel sel
 	}
 	if sel.skipOverdue {
 		b.WriteString(" AND (deadline IS NULL OR deadline > ?)")
-		args = append(args, s.timeArg(now))
+		args = append(args, s.db.Dialect().TimeArg(now))
 	}
 	return b.String(), args
 }

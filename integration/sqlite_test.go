@@ -144,7 +144,7 @@ func testTransactions(t *testing.T, d database) {
 		t.Fatal(err)
 	}
 	approvals := tide.MustRegister(engine, tidetest.ApprovalSpec())
-	insert := rebind(d.postgres, "INSERT INTO orders (id) VALUES (?)")
+	insert := d.dialect.Rebind("INSERT INTO orders (id) VALUES (?)")
 	abort := errors.New("abort")
 
 	// A cask transaction that rolls back takes the process with it.

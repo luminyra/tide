@@ -3,8 +3,6 @@ package integration
 import (
 	"context"
 	"database/sql"
-	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -143,21 +141,4 @@ func (d database) harness() tidetest.Harness {
 		Reopen: func(t *testing.T, _ tide.Store) tide.Store { return keep(d.fixture(t, false)) },
 		Staged: func(t *testing.T, s tide.Store) []dove.Message { return get(s).staged(t) },
 	}
-}
-
-func rebind(postgres bool, query string) string {
-	if !postgres {
-		return query
-	}
-	n := 0
-	var b strings.Builder
-	for _, c := range query {
-		if c == '?' {
-			n++
-			b.WriteString("$" + strconv.Itoa(n))
-			continue
-		}
-		b.WriteRune(c)
-	}
-	return b.String()
 }
