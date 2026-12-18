@@ -6,6 +6,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-18
+
+Released as `v0.3.1`.
+
 ### Changed
 
 - The SQL store uses cask v0.6.0's dialect helpers (`Dialect.Rebind`, `Dialect.TimeArg`, `ScanTime`, `Dialect.Is`) instead of its own copies; stored data is unchanged.
