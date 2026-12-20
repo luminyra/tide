@@ -11,7 +11,9 @@ import (
 // Sweep fires the Deadline events of processes whose deadline has passed
 // and the LeaseExpiry events of processes whose lease has expired, for
 // every kind registered with e, and returns how many it fired. It reads due
-// processes in batches of Config.SweepBatch until none is left.
+// processes in ID order, in batches of Config.SweepBatch, until it has passed
+// the last one, so processes that keep failing never hide the ones behind
+// them.
 //
 // Each process changes in its own transaction, which first checks that the
 // event is still due, so a signal that wins the race against the deadline
@@ -29,8 +31,9 @@ func (e *Engine) Sweep(ctx context.Context) (int, error) {
 	}
 	total := 0
 	var first error
+	after := ""
 	for {
-		refs, err := e.store.due(ctx, e.now(), targets, e.batch)
+		refs, err := e.store.due(ctx, e.now(), targets, after, e.batch)
 		if err != nil {
 			if first == nil {
 				first = err
@@ -39,6 +42,7 @@ func (e *Engine) Sweep(ctx context.Context) (int, error) {
 		}
 		fired := 0
 		for _, r := range refs {
+			after = r.id
 			ok, err := kinds[r.kind].sweepOne(ctx, r.id)
 			if err != nil {
 				e.logger.ErrorContext(ctx, "tide: sweep failed", slog.String("kind", r.kind),
@@ -53,7 +57,7 @@ func (e *Engine) Sweep(ctx context.Context) (int, error) {
 			}
 		}
 		total += fired
-		if len(refs) < e.batch || fired == 0 || ctx.Err() != nil {
+		if len(refs) < e.batch || ctx.Err() != nil {
 			return total, first
 		}
 	}

@@ -281,10 +281,11 @@ func placeholders(n int) string {
 	return strings.TrimSuffix(strings.Repeat("?, ", n), ", ")
 }
 
-func (s *SQLStore) due(ctx context.Context, now time.Time, targets []target, limit int) ([]ref, error) {
+func (s *SQLStore) due(ctx context.Context, now time.Time, targets []target, after string, limit int) ([]ref, error) {
 	var b strings.Builder
 	var args []any
-	b.WriteString("SELECT kind, id FROM " + s.table + " WHERE ended_at IS NULL AND (")
+	b.WriteString("SELECT kind, id FROM " + s.table + " WHERE ended_at IS NULL AND id > ? AND (")
+	args = append(args, after)
 	for i, t := range targets {
 		if i > 0 {
 			b.WriteString(" OR ")
@@ -353,7 +354,7 @@ func (w *sqlTx) lock(ctx context.Context, kind, id string) (record, error) {
 func (w *sqlTx) insert(ctx context.Context, r record) (record, bool, error) {
 	s := w.s
 	res, err := w.tx.ExecContext(ctx, s.db.Dialect().Rebind("INSERT INTO "+s.table+" ("+s.cols+") VALUES ("+placeholders(21)+
-		", "+s.jsonParam()+") ON CONFLICT (kind, idempotency_key) DO NOTHING"),
+		", "+s.jsonParam()+") ON CONFLICT DO NOTHING"),
 		r.ID, r.Kind, r.Key, r.Subject, string(r.State), r.Event, r.Version, string(r.Data),
 		s.db.Dialect().TimeArg(r.Deadline), r.LeaseOwner, r.LeaseGeneration, s.db.Dialect().TimeArg(r.LeaseExpires), r.Attempts,
 		jsonArg(r.Progress), r.ExternalID, r.Checkpoint, jsonArg(r.Result), r.Reason,
@@ -368,6 +369,14 @@ func (w *sqlTx) insert(ctx context.Context, r record) (record, bool, error) {
 	}
 	existing, err := s.byKeyOn(ctx, w.tx, r.Kind, r.Key)
 	if errors.Is(err, ErrNotFound) {
+		var one int
+		err := w.tx.QueryRowContext(ctx, s.db.Dialect().Rebind("SELECT 1 FROM "+s.table+" WHERE id = ?"), r.ID).Scan(&one)
+		if err == nil {
+			return record{}, false, invalid("process ID %s already exists", r.ID)
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return record{}, false, errs.Wrap(err, "tide: insert process")
+		}
 		// A concurrent Start committed a process this snapshot cannot see.
 		return record{}, false, errs.Errorf("%w: %s with key %s", ErrConflict, r.Kind, r.Key)
 	}
@@ -415,6 +424,10 @@ func (s *SQLStore) claimable(kind string, states []State, now time.Time, sel sel
 	}
 	b.WriteString(" AND (lease_owner = '' OR lease_expires <= ?)")
 	args = append(args, s.db.Dialect().TimeArg(now))
+	if sel.after != "" {
+		b.WriteString(" AND id > ?")
+		args = append(args, sel.after)
+	}
 	if len(sel.subjects) != 0 {
 		b.WriteString(" AND subject IN (" + placeholders(len(sel.subjects)) + ")")
 		for _, sub := range sel.subjects {
@@ -487,10 +500,10 @@ func (w *sqlTx) next(ctx context.Context, kind string, states []State, now time.
 			}
 		}
 		if len(rows) < limit {
-			break
+			return record{}, noWork
 		}
 	}
-	return record{}, noWork
+	return record{}, &ScanError{After: after, err: noWork}
 }
 
 func (w *sqlTx) stage(ctx context.Context, msgs []dove.Message) error {

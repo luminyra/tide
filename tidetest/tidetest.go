@@ -315,6 +315,14 @@ func testStart(t *testing.T, e *env) {
 	if err != nil || c.ID != "custom-id" || !c.Deadline.Equal(at) {
 		t.Fatalf("custom start %+v, %v", c, err)
 	}
+	// Another start with the same ID but a new key is invalid, in any kind,
+	// and leaves the store usable.
+	if _, err := e.approvals.Start(ctx, tide.Start[Approval]{ID: "custom-id", Key: "other"}); !errors.Is(err, tide.ErrInvalid) {
+		t.Fatalf("duplicate ID: %v", err)
+	}
+	if _, err := e.jobs.Start(ctx, tide.Start[Job]{ID: "custom-id"}); !errors.Is(err, tide.ErrInvalid) {
+		t.Fatalf("duplicate ID in another kind: %v", err)
+	}
 	if _, err := e.jobs.Start(ctx, tide.Start[Job]{Deadline: at}); !errors.Is(err, tide.ErrInvalid) {
 		t.Fatalf("deadline in a state without deadline event: %v", err)
 	}
@@ -709,10 +717,15 @@ func testReconcile(t *testing.T, e *env) {
 	wantState(t, p, "succeeded")
 	// Or routes it to manual review.
 	k := e.startJob("")
-	kp, _ := e.jobs.Claim(ctx, k.ID, "start", "w1", time.Minute)
+	kp, err := e.jobs.Claim(ctx, k.ID, "start", "w1", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
 	e.clock.Advance(time.Minute)
 	e.sweep()
-	e.jobs.Claim(ctx, k.ID, "start", "w1", time.Minute)
+	if _, err := e.jobs.Claim(ctx, k.ID, "start", "w1", time.Minute); err != nil {
+		t.Fatal(err)
+	}
 	e.clock.Advance(time.Minute)
 	e.sweep()
 	r, err := e.jobs.Fire(ctx, k.ID, "escalate", tide.Change[Job]{Reason: "needs a human"})
@@ -1047,12 +1060,19 @@ func testClaimFilter(t *testing.T, e *env) {
 	pick := deliverTo("w4", nil, 1)
 	pick.Filter.Match = func(p tide.Process[Command]) bool { return p.ID != b.ID }
 	pick.Filter.Scan = 1
-	if _, err := e.commands.ClaimNextWith(ctx, pick); !errors.Is(err, tide.ErrNoWork) {
+	_, err = e.commands.ClaimNextWith(ctx, pick)
+	se, ok := errors.AsType[*tide.ScanError](err)
+	if !errors.Is(err, tide.ErrNoWork) || !ok || se.After != b.ID {
 		t.Fatalf("scan of one: %v", err)
 	}
-	pick.Filter.Scan = 0
+	// ScanError.After continues past the rejected candidates.
+	pick.Filter.After = se.After
 	if p, err = e.commands.ClaimNextWith(ctx, pick); err != nil || p.ID != z.ID {
 		t.Fatalf("after a mismatch %s, %v; want %s", p.ID, err, z.ID)
+	}
+	_, err = e.commands.ClaimNextWith(ctx, pick)
+	if _, ok := errors.AsType[*tide.ScanError](err); !errors.Is(err, tide.ErrNoWork) || ok {
+		t.Fatalf("end of the queue: %v", err)
 	}
 	for _, bad := range []tide.Filter[Command]{{Scan: -1}, {Within: []string{""}}, {Has: []string{""}}} {
 		cl := deliverTo("w9", nil, 1)

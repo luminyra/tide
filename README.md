@@ -142,7 +142,7 @@ instance of a kind. It is one row with these fields:
 
 | Field | Meaning |
 | --- | --- |
-| `ID` | A time-ordered UUIDv7, unless `Start.ID` gives one |
+| `ID` | A time-ordered UUIDv7, unless `Start.ID` gives one; a `Start.ID` already in the table is `ErrInvalid` |
 | `Kind`, `Key` | The kind name, and the idempotency key, unique within the kind |
 | `Subject` | Optional: whom or what the process concerns, for listing and claiming |
 | `Labels` | Optional indexed tags, sorted and unique, such as required capabilities, for claiming |
@@ -354,6 +354,7 @@ p, err := commands.ClaimNextWith(ctx, tide.Claim[Command]{
 | `Has` | that carry all these labels | `labels @> $1::jsonb`, GIN-indexed |
 | `SkipOverdue` | whose deadline has not passed | `deadline IS NULL OR deadline > now` |
 | `Match` | that a Go predicate accepts, examining at most `Scan` (default 100) | after the query, in Go |
+| `After` | whose ID sorts after this cursor | `id > $1` |
 
 `Subjects`, `Within`, `Has` and `SkipOverdue` are part of the claim's single
 `SELECT ... ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED`, which walks the
@@ -362,8 +363,20 @@ cannot make, such as comparing version strings. With `Match`, tide reads
 candidates in ID order without locking them, and locks only the first one
 that matches, checking again that it is still claimable. A candidate that
 another claim locked or took is skipped. After `Scan` candidates without a
-match, the claim returns `ErrNoWork`, so keep `Match` a refinement that
-rarely says no.
+match, the claim returns a `*ScanError`, which matches `ErrNoWork`, so keep
+`Match` a refinement that rarely says no. When it can say no to many
+processes in a row, keep a cursor per claimer so that later claims get past
+them: pass `ScanError.After` as `Filter.After` next time, and reset the cursor
+when a claim returns `ErrNoWork` without a `ScanError`.
+
+```go
+p, err := commands.ClaimNextWith(ctx, claim) // claim.Filter.After = cursor
+if se, ok := errors.AsType[*tide.ScanError](err); ok {
+	cursor = se.After // continue here on the next poll
+} else if errors.Is(err, tide.ErrNoWork) {
+	cursor = "" // reached the end: start from the oldest again
+}
+```
 
 ### Reserve, then execute
 
@@ -488,7 +501,9 @@ returns. The relay still picks the message up at its next poll.
 `Engine.Sweep(ctx)` finds processes whose deadline or lease expiry is due,
 in states that have a matching event, for every registered kind. It fires
 each one in its own transaction, which first checks that the event is still
-due. It returns how many it fired. Run it periodically:
+due. It returns how many it fired. It walks the due processes once in ID
+order, so a process whose transition keeps failing (logged, and returned as
+the first error) never holds back the ones behind it. Run it periodically:
 
 ```go
 sched := tick.Scheduler{Claimer: box.Claimer()} // optional: one replica per run

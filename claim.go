@@ -51,10 +51,29 @@ type Filter[T any] struct {
 	// once per process.
 	Match func(p Process[T]) bool
 	// Scan caps how many candidates Match examines before ClaimNextWith
-	// gives up with ErrNoWork. Zero means 100. It has no effect without
-	// Match.
+	// gives up with a [*ScanError], which matches ErrNoWork. Zero means 100.
+	// It has no effect without Match.
 	Scan int
+	// After, when set, restricts the claim to processes whose ID sorts
+	// after it. Pass ScanError.After to continue past candidates that Match
+	// rejected, and start again from the empty cursor when a claim returns
+	// ErrNoWork without a ScanError.
+	After string
 }
+
+// ScanError reports that [Kind.ClaimNextWith] examined Filter.Scan
+// candidates without a match while more may follow. It matches ErrNoWork.
+type ScanError struct {
+	// After is the ID of the last candidate examined: give it as
+	// Filter.After to continue from there.
+	After string
+	err   error
+}
+
+func (e *ScanError) Error() string { return e.err.Error() + " within the scan limit" }
+
+// Unwrap returns the ErrNoWork error.
+func (e *ScanError) Unwrap() error { return e.err }
 
 // selector is the untyped form of a Filter for the store.
 type selector struct {
@@ -64,11 +83,15 @@ type selector struct {
 	skipOverdue bool
 	match       func(record) (bool, error)
 	scan        int
+	after       string
 }
 
 // admits reports whether r meets the filter's conditions besides Match.
 // Stores check the state and the lease themselves.
 func (s selector) admits(r record, now time.Time) bool {
+	if r.ID <= s.after {
+		return false
+	}
 	if len(s.subjects) != 0 && !slices.Contains(s.subjects, r.Subject) {
 		return false
 	}
@@ -91,7 +114,7 @@ func (f Filter[T]) selector() (selector, error) {
 	if f.Scan < 0 {
 		return selector{}, invalid("negative Scan")
 	}
-	s := selector{subjects: f.Subjects, has: f.Has, skipOverdue: f.SkipOverdue, scan: f.Scan}
+	s := selector{subjects: f.Subjects, has: f.Has, skipOverdue: f.SkipOverdue, scan: f.Scan, after: f.After}
 	if f.Within != nil {
 		var err error
 		if s.within, err = labels(f.Within); err != nil {

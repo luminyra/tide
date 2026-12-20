@@ -214,7 +214,7 @@ func (k *Kind[T]) Start(ctx context.Context, in Start[T]) (Process[T], error) {
 			Version: 1, Data: data, Created: now, Updated: now,
 		}
 		if r.ID == "" {
-			r.ID = newID(now)
+			r.ID = newID()
 		}
 		if r.Key == "" {
 			r.Key = r.ID

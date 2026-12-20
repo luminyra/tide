@@ -129,10 +129,10 @@ func (m *MemoryStore) list(ctx context.Context, kind string, q Query, after stri
 	return out, nil
 }
 
-func (m *MemoryStore) due(ctx context.Context, now time.Time, targets []target, limit int) (out []ref, err error) {
+func (m *MemoryStore) due(ctx context.Context, now time.Time, targets []target, after string, limit int) (out []ref, err error) {
 	m.view(ctx, func(rows map[string]record, _ map[[2]string]string) {
 		for _, r := range rows {
-			if r.Ended.IsZero() && isDue(r, now, targets) {
+			if r.ID > after && r.Ended.IsZero() && isDue(r, now, targets) {
 				out = append(out, ref{r.Kind, r.ID})
 			}
 		}
@@ -198,7 +198,7 @@ func (tx *memoryTx) next(ctx context.Context, kind string, states []State, now t
 			return clone(r), nil
 		}
 		if i == sel.scan {
-			break
+			return record{}, &ScanError{After: found[i-1].ID, err: errs.Errorf("%w: %s", ErrNoWork, kind)}
 		}
 		ok, err := sel.match(r)
 		if err != nil {

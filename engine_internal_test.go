@@ -319,11 +319,11 @@ type failingStore struct {
 	dueErr, txErr error
 }
 
-func (f failingStore) due(ctx context.Context, now time.Time, targets []target, limit int) ([]ref, error) {
+func (f failingStore) due(ctx context.Context, now time.Time, targets []target, after string, limit int) ([]ref, error) {
 	if f.dueErr != nil {
 		return nil, f.dueErr
 	}
-	return f.MemoryStore.due(ctx, now, targets, limit)
+	return f.MemoryStore.due(ctx, now, targets, after, limit)
 }
 
 func (f failingStore) tx(ctx context.Context, fn func(context.Context, writer) error) error {
@@ -402,5 +402,42 @@ func TestHooksOnCorruptData(t *testing.T) {
 	}
 	if _, err := k.Cancel(ctx, p.ID, Change[item]{}); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("entry of corrupt data: %v", err)
+	}
+}
+
+// TestSweepPastFailures checks that processes which keep failing at the
+// head of the queue do not hide due processes behind them.
+func TestSweepPastFailures(t *testing.T) {
+	ctx := t.Context()
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	e, _ := New(NewMemoryStore(), Config{SweepBatch: 2, Now: func() time.Time { return now },
+		Logger: slog.New(slog.DiscardHandler)})
+	spec := validSpec()
+	boom := errors.New("boom")
+	spec.OnEntry = func(_ context.Context, en Entry[item]) ([]dove.Message, error) {
+		if en.Trigger == Deadline && en.Data.Name == "poison" {
+			return nil, boom
+		}
+		return nil, nil
+	}
+	k := MustRegister(e, spec)
+	var good string
+	for _, name := range []string{"poison", "poison", "poison", "good"} {
+		p, err := k.Start(ctx, Start[item]{Data: item{Name: name}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := k.Fire(ctx, p.ID, "wait", Change[item]{}); err != nil {
+			t.Fatal(err)
+		}
+		good = p.ID
+	}
+	now = now.Add(time.Hour)
+	n, err := e.Sweep(ctx)
+	if n != 1 || !errors.Is(err, boom) {
+		t.Fatalf("swept %d, %v", n, err)
+	}
+	if got, _ := k.Get(ctx, good); got.State != "queued" {
+		t.Fatalf("good process in %q", got.State)
 	}
 }

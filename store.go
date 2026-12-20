@@ -20,7 +20,7 @@ type Store interface {
 	list(ctx context.Context, kind string, q Query, after string, limit int) ([]record, error)
 	// due returns up to limit processes whose deadline or lease expiry has
 	// passed at now, in the states of targets.
-	due(ctx context.Context, now time.Time, targets []target, limit int) ([]ref, error)
+	due(ctx context.Context, now time.Time, targets []target, after string, limit int) ([]ref, error)
 }
 
 // writer changes processes inside a transaction.

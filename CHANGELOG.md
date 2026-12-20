@@ -6,6 +6,21 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-20
+
+Released as `v0.4.0`.
+
+### Added
+
+- `Filter.After` restricts `ClaimNextWith` to processes whose ID sorts after a cursor, and `ScanError`, which `ClaimNextWith` returns when `Match` rejected `Filter.Scan` candidates and more may follow. It matches `ErrNoWork`, as before, and its `After` field is the cursor that continues past the rejected candidates, so callers can stop a run of rejected processes at the head of the queue from starving the ones behind it.
+
+### Fixed
+
+- `Engine.Sweep` walks the due processes with an ID cursor instead of rereading the head of the queue, and no longer stops after a batch in which nothing fired. A batch of processes whose transitions keep failing no longer hides every due deadline and lease expiry behind it.
+- `SQLStore`: `Start` with a `Start.ID` that already exists returns `ErrInvalid`, as `MemoryStore` does, instead of a raw primary-key violation that aborted the PostgreSQL transaction.
+- Generated IDs use the standard library's `uuid.NewV7`, so IDs made within one millisecond also sort in creation order.
+- `tidetest`: the conformance suite checks the errors of its `Claim` calls.
+
 ## [0.3.1] - 2026-12-18
 
 Released as `v0.3.1`.
