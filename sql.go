@@ -5,8 +5,8 @@ import (
 	"database/sql"
 	"encoding/json/v2"
 	"errors"
-	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -48,7 +48,6 @@ type SQLStore struct {
 	postgres bool
 	table    string
 	index    string
-	cols     string
 }
 
 const columns = "id, kind, idempotency_key, subject, state, event, version, data, deadline, " +
@@ -60,7 +59,7 @@ func NewSQLStore(db *cask.DB, cfg SQLConfig) (*SQLStore, error) {
 	if db == nil {
 		return nil, invalid("nil cask DB")
 	}
-	s := &SQLStore{db: db, outbox: cfg.Outbox, table: cfg.Table, cols: columns}
+	s := &SQLStore{db: db, outbox: cfg.Outbox, table: cfg.Table}
 	switch d := db.Dialect(); {
 	case d.Is(cask.Postgres):
 		s.postgres = true
@@ -150,26 +149,30 @@ func jsonArg(b []byte) any {
 	return string(b)
 }
 
-type rowScanner interface{ Scan(dest ...any) error }
+type processRow struct {
+	ID, Kind, IdempotencyKey, Subject string
+	State                             State
+	Event                             string
+	Version                           int64
+	Data                              []byte
+	Deadline                          cask.Time
+	LeaseOwner                        string
+	LeaseGeneration                   int64
+	LeaseExpires                      cask.Time
+	Attempts                          int
+	Progress                          []byte
+	ExternalID, Checkpoint            string
+	Result                            []byte
+	Reason                            string
+	CreatedAt, UpdatedAt, EndedAt     cask.Time
+	Labels                            cask.JSON[[]string]
+}
 
-func scanRecord(row rowScanner) (record, error) {
-	var r record
-	var state string
-	var tags []byte
-	err := row.Scan(&r.ID, &r.Kind, &r.Key, &r.Subject, &state, &r.Event, &r.Version, &r.Data,
-		cask.ScanTime(&r.Deadline), &r.LeaseOwner, &r.LeaseGeneration, cask.ScanTime(&r.LeaseExpires), &r.Attempts,
-		&r.Progress, &r.ExternalID, &r.Checkpoint, &r.Result, &r.Reason,
-		cask.ScanTime(&r.Created), cask.ScanTime(&r.Updated), cask.ScanTime(&r.Ended), &tags)
-	r.State = State(state)
-	if err == nil && len(tags) != 0 {
-		if jerr := json.Unmarshal(tags, &r.Labels); jerr != nil {
-			err = fmt.Errorf("tide: labels of %s: %w", r.ID, jerr)
-		}
-	}
-	if len(r.Labels) == 0 {
-		r.Labels = nil
-	}
-	return r, err
+func (r processRow) record() record {
+	return record{ID: r.ID, Kind: r.Kind, Key: r.IdempotencyKey, Subject: r.Subject, Labels: r.Labels.V, State: r.State, Event: r.Event,
+		Version: r.Version, Data: r.Data, Deadline: r.Deadline.Time, LeaseOwner: r.LeaseOwner, LeaseGeneration: r.LeaseGeneration,
+		LeaseExpires: r.LeaseExpires.Time, Attempts: r.Attempts, Progress: r.Progress, ExternalID: r.ExternalID, Checkpoint: r.Checkpoint,
+		Result: r.Result, Reason: r.Reason, Created: r.CreatedAt.Time, Updated: r.UpdatedAt.Time, Ended: r.EndedAt.Time}
 }
 
 // labelsArg encodes labels as a JSON array, never null.
@@ -187,70 +190,55 @@ func (s *SQLStore) tx(ctx context.Context, fn func(context.Context, writer) erro
 	})
 }
 
-func (s *SQLStore) one(ctx context.Context, q cask.Querier, notFoundErr error, query string, args ...any) (record, error) {
-	r, err := scanRecord(q.QueryRowContext(ctx, s.db.Dialect().Rebind(query), args...))
-	if errors.Is(err, sql.ErrNoRows) {
+func (s *SQLStore) one(ctx context.Context, notFoundErr error, query string, args cask.Args) (record, error) {
+	r, err := s.db.Get[processRow](ctx, query, args)
+	if errors.Is(err, cask.ErrNotFound) {
 		return record{}, notFoundErr
 	}
 	if err != nil {
 		return record{}, errs.Wrap(err, "tide: read process")
 	}
-	return r, nil
+	return r.record(), nil
 }
 
 func (s *SQLStore) get(ctx context.Context, kind, id string) (record, error) {
-	return s.one(ctx, s.db.Conn(ctx), notFound(kind, id),
-		"SELECT "+s.cols+" FROM "+s.table+" WHERE id = ? AND kind = ?", id, kind)
+	return s.byID(ctx, kind, id, "")
+}
+
+func (s *SQLStore) byID(ctx context.Context, kind, id, lock string) (record, error) {
+	return s.one(ctx, notFound(kind, id),
+		"SELECT "+columns+" FROM "+s.table+" WHERE id = @id AND kind = @kind"+lock, cask.Args{"id": id, "kind": kind})
 }
 
 func (s *SQLStore) byKey(ctx context.Context, kind, key string) (record, error) {
-	return s.byKeyOn(ctx, s.db.Conn(ctx), kind, key)
-}
-
-func (s *SQLStore) byKeyOn(ctx context.Context, q cask.Querier, kind, key string) (record, error) {
-	return s.one(ctx, q, errs.Errorf("%w: %s with key %s", ErrNotFound, kind, key),
-		"SELECT "+s.cols+" FROM "+s.table+" WHERE kind = ? AND idempotency_key = ?", kind, key)
+	return s.one(ctx, errs.Errorf("%w: %s with key %s", ErrNotFound, kind, key),
+		"SELECT "+columns+" FROM "+s.table+" WHERE kind = @kind AND idempotency_key = @key", cask.Args{"kind": kind, "key": key})
 }
 
 func (s *SQLStore) list(ctx context.Context, kind string, q Query, after string, limit int) ([]record, error) {
-	var b strings.Builder
-	args := []any{kind, after}
-	b.WriteString("SELECT " + s.cols + " FROM " + s.table + " WHERE kind = ? AND id > ?")
+	query := "SELECT " + columns + " FROM " + s.table + " WHERE kind = @kind AND id > @after"
 	if len(q.States) != 0 {
-		b.WriteString(" AND state IN (" + placeholders(len(q.States)) + ")")
-		for _, st := range q.States {
-			args = append(args, string(st))
-		}
+		query += " AND state IN (@states)"
 	}
 	if q.Subject != "" {
-		b.WriteString(" AND subject = ?")
-		args = append(args, q.Subject)
+		query += " AND subject = @subject"
 	}
 	if q.LeaseOwner != "" {
-		b.WriteString(" AND lease_owner = ?")
-		args = append(args, q.LeaseOwner)
+		query += " AND lease_owner = @owner"
 	}
-	b.WriteString(" ORDER BY id LIMIT ?")
-	args = append(args, limit)
-	return s.many(ctx, s.db.Conn(ctx), b.String(), args...)
+	return s.many(ctx, query+" ORDER BY id LIMIT @limit", cask.Args{
+		"kind": kind, "after": after, "states": q.States, "subject": q.Subject, "owner": q.LeaseOwner, "limit": limit,
+	})
 }
 
-func (s *SQLStore) many(ctx context.Context, q cask.Querier, query string, args ...any) ([]record, error) {
-	rows, err := q.QueryContext(ctx, s.db.Dialect().Rebind(query), args...)
+func (s *SQLStore) many(ctx context.Context, query string, args cask.Args) ([]record, error) {
+	rows, err := s.db.List[processRow](ctx, query, args)
 	if err != nil {
 		return nil, errs.Wrap(err, "tide: list processes")
 	}
-	defer rows.Close()
-	out := []record{}
-	for rows.Next() {
-		r, err := scanRecord(rows)
-		if err != nil {
-			return nil, errs.Wrap(err, "tide: list processes")
-		}
-		out = append(out, r)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, errs.Wrap(err, "tide: list processes")
+	out := make([]record, len(rows))
+	for i, r := range rows {
+		out[i] = r.record()
 	}
 	return out, nil
 }
@@ -260,50 +248,29 @@ func placeholders(n int) string {
 }
 
 func (s *SQLStore) due(ctx context.Context, now time.Time, targets []target, after string, limit int) ([]ref, error) {
-	var b strings.Builder
-	var args []any
-	b.WriteString("SELECT kind, id FROM " + s.table + " WHERE ended_at IS NULL AND id > ? AND (")
-	args = append(args, after)
+	args := cask.Args{"after": after, "now": cask.Time{Time: now}, "limit": limit}
+	var kinds []string
 	for i, t := range targets {
-		if i > 0 {
-			b.WriteString(" OR ")
-		}
-		b.WriteString("(kind = ? AND (")
-		args = append(args, t.kind)
+		n := strconv.Itoa(i)
+		args["kind"+n], args["deadline"+n], args["expiry"+n] = t.kind, t.deadline, t.expiry
 		var conds []string
 		if len(t.deadline) != 0 {
-			conds = append(conds, "(deadline <= ? AND state IN ("+placeholders(len(t.deadline))+"))")
-			args = append(args, s.db.Dialect().TimeArg(now))
-			for _, st := range t.deadline {
-				args = append(args, string(st))
-			}
+			conds = append(conds, "(deadline <= @now AND state IN (@deadline"+n+"))")
 		}
 		if len(t.expiry) != 0 {
-			conds = append(conds, "(lease_expires <= ? AND state IN ("+placeholders(len(t.expiry))+"))")
-			args = append(args, s.db.Dialect().TimeArg(now))
-			for _, st := range t.expiry {
-				args = append(args, string(st))
-			}
+			conds = append(conds, "(lease_expires <= @now AND state IN (@expiry"+n+"))")
 		}
-		b.WriteString(strings.Join(conds, " OR ") + "))")
+		kinds = append(kinds, "(kind = @kind"+n+" AND ("+strings.Join(conds, " OR ")+"))")
 	}
-	b.WriteString(") ORDER BY id LIMIT ?")
-	args = append(args, limit)
-	rows, err := s.db.Conn(ctx).QueryContext(ctx, s.db.Dialect().Rebind(b.String()), args...)
+	type row struct{ Kind, ID string }
+	rows, err := s.db.List[row](ctx, "SELECT kind, id FROM "+s.table+" WHERE ended_at IS NULL AND id > @after AND ("+
+		strings.Join(kinds, " OR ")+") ORDER BY id LIMIT @limit", args)
 	if err != nil {
 		return nil, errs.Wrap(err, "tide: find due processes")
 	}
-	defer rows.Close()
-	var out []ref
-	for rows.Next() {
-		var r ref
-		if err := rows.Scan(&r.kind, &r.id); err != nil {
-			return nil, errs.Wrap(err, "tide: find due processes")
-		}
-		out = append(out, r)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, errs.Wrap(err, "tide: find due processes")
+	out := make([]ref, len(rows))
+	for i, r := range rows {
+		out[i] = ref{r.Kind, r.ID}
 	}
 	return out, nil
 }
@@ -323,13 +290,12 @@ func (w *sqlTx) forUpdate() string {
 }
 
 func (w *sqlTx) lock(ctx context.Context, kind, id string) (record, error) {
-	return w.s.one(ctx, w.tx, notFound(kind, id),
-		"SELECT "+w.s.cols+" FROM "+w.s.table+" WHERE id = ? AND kind = ?"+w.forUpdate(), id, kind)
+	return w.s.byID(ctx, kind, id, w.forUpdate())
 }
 
 func (w *sqlTx) insert(ctx context.Context, r record) (record, bool, error) {
 	s := w.s
-	res, err := w.tx.ExecContext(ctx, s.db.Dialect().Rebind("INSERT INTO "+s.table+" ("+s.cols+") VALUES ("+placeholders(21)+
+	res, err := w.tx.ExecContext(ctx, s.db.Dialect().Rebind("INSERT INTO "+s.table+" ("+columns+") VALUES ("+placeholders(21)+
 		", "+s.jsonParam()+") ON CONFLICT DO NOTHING"),
 		r.ID, r.Kind, r.Key, r.Subject, string(r.State), r.Event, r.Version, string(r.Data),
 		s.db.Dialect().TimeArg(r.Deadline), r.LeaseOwner, r.LeaseGeneration, s.db.Dialect().TimeArg(r.LeaseExpires), r.Attempts,
@@ -343,14 +309,13 @@ func (w *sqlTx) insert(ctx context.Context, r record) (record, bool, error) {
 	} else if n == 1 {
 		return r, true, nil
 	}
-	existing, err := s.byKeyOn(ctx, w.tx, r.Kind, r.Key)
+	existing, err := s.byKey(ctx, r.Kind, r.Key)
 	if errors.Is(err, ErrNotFound) {
-		var one int
-		err := w.tx.QueryRowContext(ctx, s.db.Dialect().Rebind("SELECT 1 FROM "+s.table+" WHERE id = ?"), r.ID).Scan(&one)
+		_, err := s.db.Get[int](ctx, "SELECT 1 FROM "+s.table+" WHERE id = @id", cask.Args{"id": r.ID})
 		if err == nil {
 			return record{}, false, invalid("process ID %s already exists", r.ID)
 		}
-		if !errors.Is(err, sql.ErrNoRows) {
+		if !errors.Is(err, cask.ErrNotFound) {
 			return record{}, false, errs.Wrap(err, "tide: insert process")
 		}
 		// A concurrent Start committed a process this snapshot cannot see.
@@ -392,94 +357,83 @@ func (s *SQLStore) jsonParam() string {
 // claimable returns the conditions and arguments that select the processes
 // of kind in states that no live lease holds and that sel admits, besides
 // its subjects and cursor.
-func (s *SQLStore) claimable(kind string, states []State, now time.Time, sel selector) (string, []any) {
-	var b strings.Builder
-	args := []any{kind}
-	b.WriteString("kind = ? AND state IN (" + placeholders(len(states)) + ")")
-	for _, st := range states {
-		args = append(args, string(st))
-	}
-	b.WriteString(" AND (lease_owner = '' OR lease_expires <= ?)")
-	args = append(args, s.db.Dialect().TimeArg(now))
+func (s *SQLStore) claimable(kind string, states []State, now time.Time, sel selector) (string, cask.Args) {
+	args := cask.Args{"kind": kind, "states": states, "now": cask.Time{Time: now}}
+	cond := "kind = @kind AND state IN (@states) AND (lease_owner = '' OR lease_expires <= @now)"
 	if sel.within != nil {
 		if s.postgres {
-			b.WriteString(" AND labels <@ CAST(? AS jsonb)")
+			cond += " AND labels <@ CAST(@within AS jsonb)"
 		} else {
-			b.WriteString(" AND NOT EXISTS (SELECT 1 FROM json_each(labels) l WHERE l.value NOT IN (SELECT value FROM json_each(?)))")
+			cond += " AND NOT EXISTS (SELECT 1 FROM json_each(labels) l WHERE l.value NOT IN (SELECT value FROM json_each(@within)))"
 		}
-		args = append(args, labelsArg(sel.within))
+		args["within"] = labelsArg(sel.within)
 	}
 	if len(sel.has) != 0 {
 		if s.postgres {
-			b.WriteString(" AND labels @> CAST(? AS jsonb)")
+			cond += " AND labels @> CAST(@has AS jsonb)"
 		} else {
-			b.WriteString(" AND NOT EXISTS (SELECT 1 FROM json_each(?) h WHERE h.value NOT IN (SELECT value FROM json_each(labels)))")
+			cond += " AND NOT EXISTS (SELECT 1 FROM json_each(@has) h WHERE h.value NOT IN (SELECT value FROM json_each(labels)))"
 		}
-		args = append(args, labelsArg(sel.has))
+		args["has"] = labelsArg(sel.has)
 	}
 	if sel.skipOverdue {
-		b.WriteString(" AND (deadline IS NULL OR deadline > ?)")
-		args = append(args, s.db.Dialect().TimeArg(now))
+		cond += " AND (deadline IS NULL OR deadline > @now)"
 	}
-	return b.String(), args
+	return cond, args
 }
 
-// heads returns the query that reads the first limit processes after the
-// cursor ID, in ID order, that meet cond and have one of subjects. It reads
-// the head of each subject on its own from the open-process index, and merges
-// them: a single subject IN (...) in ID order walks the backlog of every
-// other subject.
-func (s *SQLStore) heads(cond string, args []any, subjects []string, after string, limit int) (string, []any) {
-	const order = " ORDER BY id LIMIT ?"
+// heads returns the query that reads the first @limit processes after the
+// cursor ID @after, in ID order, that meet cond and have one of subjects,
+// which it adds to args. It reads the head of each subject on its own from
+// the open-process index, and merges them: a single subject IN (...) in ID
+// order walks the backlog of every other subject.
+func (s *SQLStore) heads(cond string, args cask.Args, subjects []string) string {
+	const order = " ORDER BY id LIMIT @limit"
 	var branches []string
-	var all []any
 	// A long list shares branches: SQLite caps the terms of a UNION.
 	for group := range slices.Chunk(subjects, 1+len(subjects)/100) {
+		name := "subjects" + strconv.Itoa(len(branches))
+		args[name] = group
 		// The literal conditions let the planner use the partial index.
-		b := "SELECT * FROM (SELECT " + s.cols + " FROM " + s.table + " WHERE " + cond +
-			" AND id > ? AND ended_at IS NULL AND subject IN (" + placeholders(len(group)) + ")"
+		b := "SELECT * FROM (SELECT " + columns + " FROM " + s.table + " WHERE " + cond +
+			" AND id > @after AND ended_at IS NULL AND subject IN (@" + name + ")"
 		if !slices.Contains(group, "") {
 			b += " AND subject <> ''"
 		}
 		branches = append(branches, b+order+") b")
-		all = append(append(all, args...), after)
-		for _, sub := range group {
-			all = append(all, sub)
-		}
-		all = append(all, limit)
 	}
-	return strings.Join(branches, " UNION ALL ") + order, append(all, limit)
+	return strings.Join(branches, " UNION ALL ") + order
 }
 
 func (w *sqlTx) next(ctx context.Context, kind string, states []State, now time.Time, sel selector) (record, error) {
 	s := w.s
 	cond, args := s.claimable(kind, states, now, sel)
-	from := "SELECT " + s.cols + " FROM " + s.table + " WHERE " + cond
+	from := "SELECT " + columns + " FROM " + s.table + " WHERE " + cond
 	lock := ""
 	if s.postgres {
 		lock = " FOR UPDATE SKIP LOCKED"
 	}
 	noWork := errs.Errorf("%w: %s", ErrNoWork, kind)
+	args["after"] = sel.after
 	if sel.match == nil {
-		query, args := from+" AND id > ?", append(args, sel.after)
+		query := from + " AND id > @after"
 		if len(sel.subjects) != 0 {
-			query += " AND subject IN (" + placeholders(len(sel.subjects)) + ")"
-			for _, sub := range sel.subjects {
-				args = append(args, sub)
-			}
+			query += " AND subject IN (@subjects)"
+			args["subjects"] = sel.subjects
 		}
-		return s.one(ctx, w.tx, noWork, query+" ORDER BY id LIMIT 1"+lock, args...)
+		return s.one(ctx, noWork, query+" ORDER BY id LIMIT 1"+lock, args)
 	}
 	// Read candidates without locking them, and lock only the one that
 	// matches, checking again that it is still claimable.
+	query := from + " AND id > @after ORDER BY id LIMIT @limit"
+	if len(sel.subjects) != 0 {
+		query = s.heads(cond, args, sel.subjects)
+	}
 	after := sel.after
 	for examined := 0; examined < sel.scan; {
 		limit := min(sel.scan-examined, 50)
-		query, qargs := from+" AND id > ? ORDER BY id LIMIT ?", append(slices.Clip(args), after, limit)
-		if len(sel.subjects) != 0 {
-			query, qargs = s.heads(cond, args, sel.subjects, after, limit)
-		}
-		rows, err := s.many(ctx, w.tx, query, qargs...)
+		args["after"], args["limit"] = after, limit
+		rows, err := s.many(ctx, query, args)
 		if err != nil {
 			return record{}, err
 		}
@@ -492,7 +446,8 @@ func (w *sqlTx) next(ctx context.Context, kind string, states []State, now time.
 				}
 				continue
 			}
-			locked, err := s.one(ctx, w.tx, noWork, from+" AND id = ?"+lock, append(slices.Clip(args), r.ID)...)
+			args["id"] = r.ID
+			locked, err := s.one(ctx, noWork, from+" AND id = @id"+lock, args)
 			if errors.Is(err, ErrNoWork) {
 				continue // claimed or locked by another transaction meanwhile
 			}
