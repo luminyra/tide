@@ -6,6 +6,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `SQLStore.CreateTables` creates the tables and indexes that do not exist, in the transaction in its context if there is one, for programs that do not add `Schema` to their migrations.
+
 ### Changed
 
 - `SQLStore` reads rows with cask's `Get` and `List`, so cask's hooks, such as the tracing of obs/otelcask, see the statements, and `Get`, `ByKey` and `List` outside a transaction follow `cask.DB.OnReplica`.

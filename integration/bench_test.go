@@ -62,10 +62,8 @@ func BenchmarkSQL(b *testing.B) {
 		if err != nil {
 			b.Fatal(err)
 		}
-		for _, stmt := range s.Schema() {
-			if _, err := db.Exec(ctx, stmt); err != nil {
-				b.Fatal(err)
-			}
+		if err := s.CreateTables(ctx); err != nil {
+			b.Fatal(err)
 		}
 		engine, err := tide.New(s, tide.Config{})
 		if err != nil {

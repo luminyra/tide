@@ -62,10 +62,8 @@ func TestIntegrationPostgresQualifiedTable(t *testing.T) {
 	if _, err := f.pool.ExecContext(ctx, "DROP TABLE IF EXISTS public.tide_jobs"); err != nil {
 		t.Fatal(err)
 	}
-	for _, stmt := range store.Schema() {
-		if _, err := f.pool.ExecContext(ctx, stmt); err != nil {
-			t.Fatal(stmt, err)
-		}
+	if err := store.CreateTables(ctx); err != nil {
+		t.Fatal(err)
 	}
 	engine, _ := tide.New(store, tide.Config{})
 	jobs := tide.MustRegister(engine, tidetest.JobSpec())

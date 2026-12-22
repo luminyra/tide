@@ -75,10 +75,8 @@ func TestSQLiteInvalid(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, stmt := range custom.Schema() {
-		if _, err := f.pool.ExecContext(ctx, stmt); err != nil {
-			t.Fatal(err)
-		}
+	if err := f.db.Tx(ctx, custom.CreateTables); err != nil {
+		t.Fatal(err)
 	}
 	engine, err := tide.New(custom, tide.Config{})
 	if err != nil {
@@ -118,6 +116,9 @@ func TestSQLiteInvalid(t *testing.T) {
 	_ = f.pool.Close()
 	if _, err := jobs.List(ctx, tide.Query{}); err == nil {
 		t.Fatal("list on a closed pool")
+	}
+	if err := custom.CreateTables(ctx); err == nil {
+		t.Fatal("created the table on a closed pool")
 	}
 	if _, err := engine.Sweep(ctx); err == nil {
 		t.Fatal("sweep on a closed pool")

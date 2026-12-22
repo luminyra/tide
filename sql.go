@@ -55,7 +55,8 @@ const columns = "id, kind, idempotency_key, subject, state, event, version, data
 	"lease_owner, lease_generation, lease_expires, attempts, progress, external_id, checkpoint, " +
 	"result, reason, created_at, updated_at, ended_at, labels"
 
-// NewSQLStore returns a store on db. Apply [SQLStore.Schema] before use.
+// NewSQLStore returns a store on db. Create its table with
+// [SQLStore.CreateTables], or add [SQLStore.Schema] to your migrations.
 func NewSQLStore(db *cask.DB, cfg SQLConfig) (*SQLStore, error) {
 	if db == nil {
 		return nil, invalid("nil cask DB")
@@ -77,7 +78,8 @@ func NewSQLStore(db *cask.DB, cfg SQLConfig) (*SQLStore, error) {
 }
 
 // Schema returns the statements that create the table and its indexes, if
-// they do not exist, one per element. Put them in a migration.
+// they do not exist, one per element. Put them in a migration, or run
+// [SQLStore.CreateTables].
 func (s *SQLStore) Schema() []string {
 	text, bigint, json, ts := "TEXT", "BIGINT", "JSONB", "TIMESTAMPTZ"
 	if !s.postgres {
@@ -121,6 +123,18 @@ func (s *SQLStore) Schema() []string {
 		stmts = append(stmts, `CREATE INDEX IF NOT EXISTS `+i+`_labels ON `+t+` USING GIN (labels jsonb_path_ops) WHERE ended_at IS NULL`)
 	}
 	return stmts
+}
+
+// CreateTables runs the statements of [SQLStore.Schema], in the transaction
+// in ctx if there is one. Prefer a migration in production: processes that
+// create the table at the same moment can fail on PostgreSQL.
+func (s *SQLStore) CreateTables(ctx context.Context) error {
+	for _, stmt := range s.Schema() {
+		if _, err := s.db.Exec(ctx, stmt); err != nil {
+			return errs.Wrap(err, "tide: create tables")
+		}
+	}
+	return nil
 }
 
 func jsonArg(b []byte) any {

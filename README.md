@@ -131,8 +131,8 @@ case errors.Is(err, tide.ErrFinished):
 }
 ```
 
-Apply `store.Schema()` and `box.Schema()` once, in a migration or at
-startup. The runnable [examples](example_test.go) use the memory store.
+Add `store.Schema()` and `box.Schema()` to your migrations. Where there are
+none, `store.CreateTables(ctx)` runs the store's. The runnable [examples](example_test.go) use the memory store.
 
 ## The model
 
@@ -604,7 +604,7 @@ observer panics. tide does not import OpenTelemetry.
 | --- | --- |
 | Define a kind | `Spec`, `Event`, `State`, `Trigger` (`Signal`, `Deadline`, `LeaseExpiry`), `Entry` |
 | Set up | `New`, `Config`, `Register`, `MustRegister` |
-| Store | `NewSQLStore`, `SQLConfig`, `SQLStore.Schema`, `Outbox`, `NewMemoryStore` |
+| Store | `NewSQLStore`, `SQLConfig`, `SQLStore.Schema`, `SQLStore.CreateTables`, `Outbox`, `NewMemoryStore` |
 | Start and query | `Kind.Start`, `Kind.Get`, `Kind.ByKey`, `Kind.List`, `Query`, `Page` |
 | Signal | `Kind.Fire`, `Kind.Cancel`, `Change` |
 | Execute | `Kind.Claim`, `Kind.ClaimNext`, `Kind.ClaimWith`, `Kind.ClaimNextWith`, `Claim`, `Filter`, `Kind.Heartbeat`, `Kind.Report`, `Kind.Transfer`, `Lease`, `Report` |
