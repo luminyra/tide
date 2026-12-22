@@ -2,7 +2,6 @@ package tide
 
 import (
 	"context"
-	"database/sql"
 	"time"
 
 	"github.com/luminyra/dove"
@@ -39,8 +38,7 @@ type writer interface {
 	next(ctx context.Context, kind string, states []State, now time.Time, sel selector) (record, error)
 	// stage stages messages for publication when the transaction commits.
 	stage(ctx context.Context, msgs []dove.Message) error
-	// afterCommit runs fn once the transaction commits, or at once when the
-	// transaction belongs to the caller and the store cannot tell.
+	// afterCommit runs fn once the transaction commits.
 	afterCommit(ctx context.Context, fn func(context.Context))
 }
 
@@ -53,22 +51,3 @@ type target struct {
 }
 
 type ref struct{ kind, id string }
-
-type txKey struct{}
-
-// WithTx returns a context carrying tx, so that the calls of a [Kind] given
-// the context run in tx and commit or roll back with the application's own
-// writes. With github.com/luminyra/cask this is unnecessary: a SQL store
-// joins the transaction of the cask DB it was created with.
-//
-// tide cannot see when tx commits, so it runs observers and wakes the outbox
-// when each call returns. The relay still picks staged messages up at its
-// next poll.
-func WithTx(ctx context.Context, tx *sql.Tx) context.Context {
-	return context.WithValue(ctx, txKey{}, tx)
-}
-
-func txFrom(ctx context.Context) *sql.Tx {
-	tx, _ := ctx.Value(txKey{}).(*sql.Tx)
-	return tx
-}

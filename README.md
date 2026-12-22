@@ -27,8 +27,7 @@ two executors, can race, and only one of them wins.
   state. The process keeps the external request ID there, and nothing runs
   it again by itself.
 - **One transaction.** A transition can stage dove/outbox messages and your
-  own rows in the same transaction. It joins your cask transaction or your
-  `*sql.Tx`.
+  own rows in the same transaction. It joins your cask transaction.
 - **Restart-safe timeouts.** Deadlines live in the row. Any replica's
   sweeper fires them, including one started after a crash.
 
@@ -481,8 +480,7 @@ err := db.Tx(ctx, func(ctx context.Context) error {
 })
 ```
 
-With a plain `*sql.Tx`, pass `tide.WithTx(ctx, tx)` instead. Without either,
-each call runs in a cask transaction of its own.
+Without one, each call runs in a cask transaction of its own.
 
 Set `SQLConfig.Outbox` to a dove/outbox `*outbox.Outbox`. Messages then go
 into the outbox table in the transition's transaction, and tide wakes the
@@ -492,9 +490,8 @@ before marking the message sent, the relay may deliver it again with the
 same ID. Make the consumer idempotent: a duplicate `Claim` returns
 `ErrDuplicate` or `ErrLeased`, and a duplicate `Fire` returns `ErrDuplicate`.
 
-Observers and the outbox wake run after the commit of a cask transaction.
-With `WithTx`, tide cannot see the commit, so they run when the call
-returns. The relay still picks the message up at its next poll.
+Observers and the outbox wake run after the commit of the outermost cask
+transaction, and not at all when it rolls back.
 
 ## Sweeping
 
@@ -609,7 +606,7 @@ observer panics. tide does not import OpenTelemetry.
 | Signal | `Kind.Fire`, `Kind.Cancel`, `Change` |
 | Execute | `Kind.Claim`, `Kind.ClaimNext`, `Kind.ClaimWith`, `Kind.ClaimNextWith`, `Claim`, `Filter`, `Kind.Heartbeat`, `Kind.Report`, `Kind.Transfer`, `Lease`, `Report` |
 | Time | `Engine.Sweep`, `Engine.SweepJob` |
-| Transactions | `WithTx`, or a cask transaction in the context |
+| Transactions | A cask transaction in the context |
 | Test a store | `tidetest.Run` |
 
 ## Development

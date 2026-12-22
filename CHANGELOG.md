@@ -6,6 +6,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Removed
+
+- **Breaking:** `WithTx`. `SQLStore` joins only the transaction of its `cask.DB`, so observers and the outbox wake always run after the commit. Replace `tide.WithTx(ctx, tx)` with `db.Tx(ctx, func(ctx context.Context) error { ... })` on the `cask.DB` given to `NewSQLStore`.
+
 ## [0.4.0] - 2026-12-20
 
 Released as `v0.4.0`.

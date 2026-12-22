@@ -12,8 +12,7 @@
 // the database and by an optional bounded Go predicate. [Engine.Sweep] fires
 // due Deadline and LeaseExpiry events; schedule it with [Engine.SweepJob].
 // Transitions stage messages in a github.com/luminyra/dove/outbox in the
-// same transaction, and join the application's cask transaction or the
-// *sql.Tx set with [WithTx].
+// same transaction, and join the application's cask transaction.
 //
 // [NewSQLStore] keeps processes in PostgreSQL or SQLite, and
 // [NewMemoryStore] in memory, for tests.

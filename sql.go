@@ -40,8 +40,8 @@ type SQLConfig struct {
 // SQLite serializes writers itself; use it with one connection, for tests
 // and single-node programs.
 //
-// Calls join the cask transaction their context carries, or the *sql.Tx
-// set with [WithTx], and otherwise run in a cask transaction of their own.
+// Calls join the cask transaction their context carries, and otherwise run
+// in a cask transaction of their own.
 type SQLStore struct {
 	db       *cask.DB
 	outbox   Outbox
@@ -180,32 +180,9 @@ func labelsArg(ls []string) string {
 	return string(b)
 }
 
-func (s *SQLStore) querier(ctx context.Context) cask.Querier {
-	if tx := s.db.TxOf(ctx); tx != nil {
-		return tx
-	}
-	if tx := txFrom(ctx); tx != nil {
-		return tx
-	}
-	return s.db.Pool()
-}
-
 func (s *SQLStore) tx(ctx context.Context, fn func(context.Context, writer) error) error {
-	if tx := s.db.TxOf(ctx); tx != nil {
-		return fn(ctx, &sqlTx{s: s, tx: tx, cask: true})
-	}
-	if tx := txFrom(ctx); tx != nil {
-		w := &sqlTx{s: s, tx: tx}
-		if err := fn(ctx, w); err != nil {
-			return err
-		}
-		for _, f := range w.after {
-			f(ctx)
-		}
-		return nil
-	}
 	return s.db.Tx(ctx, func(ctx context.Context) error {
-		return fn(ctx, &sqlTx{s: s, tx: s.db.TxOf(ctx), cask: true})
+		return fn(ctx, &sqlTx{s: s, tx: s.db.TxOf(ctx)})
 	})
 }
 
@@ -221,12 +198,12 @@ func (s *SQLStore) one(ctx context.Context, q cask.Querier, notFoundErr error, q
 }
 
 func (s *SQLStore) get(ctx context.Context, kind, id string) (record, error) {
-	return s.one(ctx, s.querier(ctx), notFound(kind, id),
+	return s.one(ctx, s.db.Conn(ctx), notFound(kind, id),
 		"SELECT "+s.cols+" FROM "+s.table+" WHERE id = ? AND kind = ?", id, kind)
 }
 
 func (s *SQLStore) byKey(ctx context.Context, kind, key string) (record, error) {
-	return s.byKeyOn(ctx, s.querier(ctx), kind, key)
+	return s.byKeyOn(ctx, s.db.Conn(ctx), kind, key)
 }
 
 func (s *SQLStore) byKeyOn(ctx context.Context, q cask.Querier, kind, key string) (record, error) {
@@ -254,7 +231,7 @@ func (s *SQLStore) list(ctx context.Context, kind string, q Query, after string,
 	}
 	b.WriteString(" ORDER BY id LIMIT ?")
 	args = append(args, limit)
-	return s.many(ctx, s.querier(ctx), b.String(), args...)
+	return s.many(ctx, s.db.Conn(ctx), b.String(), args...)
 }
 
 func (s *SQLStore) many(ctx context.Context, q cask.Querier, query string, args ...any) ([]record, error) {
@@ -311,7 +288,7 @@ func (s *SQLStore) due(ctx context.Context, now time.Time, targets []target, aft
 	}
 	b.WriteString(") ORDER BY id LIMIT ?")
 	args = append(args, limit)
-	rows, err := s.querier(ctx).QueryContext(ctx, s.db.Dialect().Rebind(b.String()), args...)
+	rows, err := s.db.Conn(ctx).QueryContext(ctx, s.db.Dialect().Rebind(b.String()), args...)
 	if err != nil {
 		return nil, errs.Wrap(err, "tide: find due processes")
 	}
@@ -334,8 +311,6 @@ func (s *SQLStore) due(ctx context.Context, now time.Time, targets []target, aft
 type sqlTx struct {
 	s     *SQLStore
 	tx    *sql.Tx
-	cask  bool // the transaction is cask's, which runs afterCommit callbacks
-	after []func(context.Context)
 	woken bool
 }
 
@@ -524,9 +499,5 @@ func (w *sqlTx) stage(ctx context.Context, msgs []dove.Message) error {
 }
 
 func (w *sqlTx) afterCommit(ctx context.Context, fn func(context.Context)) {
-	if w.cask {
-		w.s.db.AfterCommit(ctx, fn)
-		return
-	}
-	w.after = append(w.after, fn)
+	w.s.db.AfterCommit(ctx, fn)
 }

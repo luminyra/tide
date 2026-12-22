@@ -144,7 +144,6 @@ func testTransactions(t *testing.T, d database) {
 		t.Fatal(err)
 	}
 	approvals := tide.MustRegister(engine, tidetest.ApprovalSpec())
-	insert := d.dialect.Rebind("INSERT INTO orders (id) VALUES (?)")
 	abort := errors.New("abort")
 
 	// A cask transaction that rolls back takes the process with it.
@@ -179,8 +178,17 @@ func testTransactions(t *testing.T, d database) {
 		if got, err := approvals.Get(ctx, p.ID); err != nil || got.State != "approved" {
 			t.Errorf("read in the transaction: %+v, %v", got, err)
 		}
-		if observed.Load() != 0 {
-			t.Error("observed before the commit")
+		if page, err := approvals.List(ctx, tide.Query{}); err != nil || len(page.Items) != 1 {
+			t.Errorf("list in the transaction: %d, %v", len(page.Items), err)
+		}
+		if _, err := approvals.Fire(ctx, "missing", "approve", tide.Change[tidetest.Approval]{}); !errors.Is(err, tide.ErrNotFound) {
+			t.Errorf("missing in the transaction: %v", err)
+		}
+		if _, err := approvals.Start(ctx, tide.Start[tidetest.Approval]{Key: "cask-3"}); err != nil {
+			return err
+		}
+		if observed.Load() != 0 || f.outbox.wakes.Load() != 0 {
+			t.Error("observed or woke the outbox before the commit")
 		}
 		_, err = f.db.Exec(ctx, "INSERT INTO orders (id) VALUES (@id)", cask.Args{"id": "order-2"})
 		return err
@@ -188,55 +196,10 @@ func testTransactions(t *testing.T, d database) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if observed.Load() != 2 || len(f.staged(t)) != 1 || f.outbox.wakes.Load() != 1 {
+	if observed.Load() != 3 || len(f.staged(t)) != 1 || f.outbox.wakes.Load() != 1 {
 		t.Fatalf("observed %d, staged %d, wakes %d", observed.Load(), len(f.staged(t)), f.outbox.wakes.Load())
 	}
-
-	// A plain *sql.Tx, through WithTx.
-	tx, err := f.pool.BeginTx(ctx, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	txctx := tide.WithTx(ctx, tx)
-	if _, err := approvals.Start(txctx, tide.Start[tidetest.Approval]{Key: "raw-1", Messages: []dove.Message{{Topic: "raw"}}}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := tx.ExecContext(ctx, insert, "order-3"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := approvals.ByKey(txctx, "raw-1"); err != nil {
-		t.Fatalf("read in the raw transaction: %v", err)
-	}
-	if page, err := approvals.List(txctx, tide.Query{}); err != nil || len(page.Items) != 2 {
-		t.Fatalf("list in the raw transaction: %d, %v", len(page.Items), err)
-	}
-	if err := tx.Rollback(); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := approvals.ByKey(ctx, "raw-1"); !errors.Is(err, tide.ErrNotFound) {
-		t.Fatalf("rolled-back raw process: %v", err)
-	}
-	tx, err = f.pool.BeginTx(ctx, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	txctx = tide.WithTx(ctx, tx)
-	if _, err := approvals.Start(txctx, tide.Start[tidetest.Approval]{Key: "raw-2", Messages: []dove.Message{{Topic: "raw"}}}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := approvals.Fire(txctx, "missing", "approve", tide.Change[tidetest.Approval]{}); !errors.Is(err, tide.ErrNotFound) {
-		t.Fatalf("missing in the raw transaction: %v", err)
-	}
-	if err := tx.Commit(); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := approvals.ByKey(ctx, "raw-2"); err != nil {
-		t.Fatal(err)
-	}
-	if n := len(f.staged(t)); n != 2 {
-		t.Fatalf("staged %d", n)
-	}
-	// The deadline is stored and swept as in any other transaction.
+	// The deadline is stored and swept as in a transaction of its own.
 	later, err := tide.New(f.store, tide.Config{Now: func() time.Time { return clock.Now().Add(48 * time.Hour) }})
 	if err != nil {
 		t.Fatal(err)

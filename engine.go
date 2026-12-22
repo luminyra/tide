@@ -94,8 +94,8 @@ func New(store Store, cfg Config) (*Engine, error) {
 func (e *Engine) now() time.Time { return e.clock().UTC().Truncate(time.Microsecond) }
 
 // Kind is a registered kind of process with data of type T. Its methods
-// run each change in a transaction: the one ctx carries, see [WithTx], or
-// one of their own.
+// run each change in a transaction: the one ctx carries, or one of their
+// own.
 type Kind[T any] struct {
 	e           *Engine
 	s           *spec
