@@ -1,6 +1,7 @@
 package tide
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json/v2"
@@ -59,7 +60,7 @@ func NewSQLStore(db *cask.DB, cfg SQLConfig) (*SQLStore, error) {
 	if db == nil {
 		return nil, invalid("nil cask DB")
 	}
-	s := &SQLStore{db: db, outbox: cfg.Outbox, table: cfg.Table}
+	s := &SQLStore{db: db, outbox: cfg.Outbox, table: cmp.Or(cfg.Table, "tide_process")}
 	switch d := db.Dialect(); {
 	case d.Is(cask.Postgres):
 		s.postgres = true
@@ -67,36 +68,16 @@ func NewSQLStore(db *cask.DB, cfg SQLConfig) (*SQLStore, error) {
 	default:
 		return nil, invalid("unsupported dialect %q", d.Name())
 	}
-	if s.table == "" {
-		s.table = "tide_process"
+	_, base, err := cask.SplitName(s.table, 0)
+	if err != nil {
+		return nil, invalid("table: %v", err)
 	}
-	parts := strings.Split(s.table, ".")
-	if len(parts) > 2 {
-		return nil, invalid("table name %q", s.table)
-	}
-	for _, p := range parts {
-		if !identifier(p) {
-			return nil, invalid("table name %q", s.table)
-		}
-	}
-	s.index = parts[len(parts)-1]
+	s.index = base
 	return s, nil
 }
 
-func identifier(s string) bool {
-	if s == "" {
-		return false
-	}
-	for i, c := range s {
-		if c != '_' && (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (i == 0 || c < '0' || c > '9') {
-			return false
-		}
-	}
-	return true
-}
-
 // Schema returns the statements that create the table and its indexes, if
-// they do not exist. Run them one at a time, or put them in a migration.
+// they do not exist, one per element. Put them in a migration.
 func (s *SQLStore) Schema() []string {
 	text, bigint, json, ts := "TEXT", "BIGINT", "JSONB", "TIMESTAMPTZ"
 	if !s.postgres {
