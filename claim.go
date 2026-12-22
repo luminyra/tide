@@ -31,7 +31,8 @@ type Claim[T any] struct {
 // SELECT ... FOR UPDATE SKIP LOCKED as an unfiltered claim. Match is a Go
 // predicate for what the database cannot decide, such as comparing
 // versions, examined over at most Scan candidates that the other
-// conditions already selected.
+// conditions already selected. With Match, the candidates of each subject
+// are read on their own, so the backlog of other subjects costs nothing.
 type Filter[T any] struct {
 	// Subjects, when not empty, restricts the claim to processes with one
 	// of these subjects, such as an executor's own ID and a shared queue.
@@ -114,7 +115,10 @@ func (f Filter[T]) selector() (selector, error) {
 	if f.Scan < 0 {
 		return selector{}, invalid("negative Scan")
 	}
-	s := selector{subjects: f.Subjects, has: f.Has, skipOverdue: f.SkipOverdue, scan: f.Scan, after: f.After}
+	s := selector{
+		subjects: slices.Compact(slices.Sorted(slices.Values(f.Subjects))),
+		has:      f.Has, skipOverdue: f.SkipOverdue, scan: f.Scan, after: f.After,
+	}
 	if f.Within != nil {
 		var err error
 		if s.within, err = labels(f.Within); err != nil {

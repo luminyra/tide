@@ -257,6 +257,7 @@ func Run(t *testing.T, h Harness) {
 		{"CancelIsFinal", testCancel},
 		{"ClaimNext", testClaimNext},
 		{"ClaimNextFiltered", testClaimFilter},
+		{"ClaimNextOfSubjects", testClaimSubjects},
 		{"ConcurrentFilteredClaims", testConcurrentFilteredClaims},
 		{"LeaseContinuesAndTransfers", testLeaseContinues},
 		{"RequeueKeepsOwnDeadline", testOwnDeadline},
@@ -1104,6 +1105,40 @@ func testClaimFilter(t *testing.T, e *env) {
 	}
 	if _, err := e.commands.Cancel(ctx, c.ID, tide.Change[Command]{Labels: []string{""}}); !errors.Is(err, tide.ErrInvalid) {
 		t.Fatalf("empty label in a change: %v", err)
+	}
+}
+
+// testClaimSubjects checks that a claim for several subjects takes the
+// oldest process of any of them, with and without Match.
+func testClaimSubjects(t *testing.T, e *env) {
+	ctx := t.Context()
+	subjects := []string{"w1", "*", "w1", ""} // repeated and empty ones too
+	for i := range 150 {
+		subjects = append(subjects, fmt.Sprint("pool-", i))
+	}
+	for _, match := range []func(tide.Process[Command]) bool{nil, func(tide.Process[Command]) bool { return true }} {
+		var want []string
+		for _, subject := range []string{"*", "w2", "w1", "pool-149", "", "w2", "*", "pool-0", "w1"} {
+			if p := e.startCommand(tide.Start[Command]{Subject: subject}); subject != "w2" {
+				want = append(want, p.ID)
+			}
+		}
+		claim := deliverTo("w1", nil, 1)
+		claim.Filter.Subjects, claim.Filter.Match = subjects, match
+		var got []string
+		for {
+			p, err := e.commands.ClaimNextWith(ctx, claim)
+			if errors.Is(err, tide.ErrNoWork) {
+				break
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			got = append(got, p.ID)
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("claimed %v, want %v", got, want)
+		}
 	}
 }
 

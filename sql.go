@@ -132,6 +132,7 @@ func (s *SQLStore) Schema() []string {
 )`,
 		`CREATE INDEX IF NOT EXISTS ` + i + `_state ON ` + t + ` (kind, state, id)`,
 		`CREATE INDEX IF NOT EXISTS ` + i + `_subject ON ` + t + ` (kind, subject, id) WHERE subject <> ''`,
+		`CREATE INDEX IF NOT EXISTS ` + i + `_open ON ` + t + ` (kind, subject, id) WHERE ended_at IS NULL AND subject <> ''`,
 		`CREATE INDEX IF NOT EXISTS ` + i + `_deadline ON ` + t + ` (deadline) WHERE ended_at IS NULL AND deadline IS NOT NULL`,
 		`CREATE INDEX IF NOT EXISTS ` + i + `_lease ON ` + t + ` (lease_expires) WHERE ended_at IS NULL AND lease_expires IS NOT NULL`,
 		`CREATE INDEX IF NOT EXISTS ` + i + `_owner ON ` + t + ` (kind, lease_owner, id) WHERE lease_owner <> ''`,
@@ -389,7 +390,8 @@ func (s *SQLStore) jsonParam() string {
 }
 
 // claimable returns the conditions and arguments that select the processes
-// of kind in states that no live lease holds and that sel admits.
+// of kind in states that no live lease holds and that sel admits, besides
+// its subjects and cursor.
 func (s *SQLStore) claimable(kind string, states []State, now time.Time, sel selector) (string, []any) {
 	var b strings.Builder
 	args := []any{kind}
@@ -399,16 +401,6 @@ func (s *SQLStore) claimable(kind string, states []State, now time.Time, sel sel
 	}
 	b.WriteString(" AND (lease_owner = '' OR lease_expires <= ?)")
 	args = append(args, s.db.Dialect().TimeArg(now))
-	if sel.after != "" {
-		b.WriteString(" AND id > ?")
-		args = append(args, sel.after)
-	}
-	if len(sel.subjects) != 0 {
-		b.WriteString(" AND subject IN (" + placeholders(len(sel.subjects)) + ")")
-		for _, sub := range sel.subjects {
-			args = append(args, sub)
-		}
-	}
 	if sel.within != nil {
 		if s.postgres {
 			b.WriteString(" AND labels <@ CAST(? AS jsonb)")
@@ -432,24 +424,62 @@ func (s *SQLStore) claimable(kind string, states []State, now time.Time, sel sel
 	return b.String(), args
 }
 
+// heads returns the query that reads the first limit processes after the
+// cursor ID, in ID order, that meet cond and have one of subjects. It reads
+// the head of each subject on its own from the open-process index, and merges
+// them: a single subject IN (...) in ID order walks the backlog of every
+// other subject.
+func (s *SQLStore) heads(cond string, args []any, subjects []string, after string, limit int) (string, []any) {
+	const order = " ORDER BY id LIMIT ?"
+	var branches []string
+	var all []any
+	// A long list shares branches: SQLite caps the terms of a UNION.
+	for group := range slices.Chunk(subjects, 1+len(subjects)/100) {
+		// The literal conditions let the planner use the partial index.
+		b := "SELECT * FROM (SELECT " + s.cols + " FROM " + s.table + " WHERE " + cond +
+			" AND id > ? AND ended_at IS NULL AND subject IN (" + placeholders(len(group)) + ")"
+		if !slices.Contains(group, "") {
+			b += " AND subject <> ''"
+		}
+		branches = append(branches, b+order+") b")
+		all = append(append(all, args...), after)
+		for _, sub := range group {
+			all = append(all, sub)
+		}
+		all = append(all, limit)
+	}
+	return strings.Join(branches, " UNION ALL ") + order, append(all, limit)
+}
+
 func (w *sqlTx) next(ctx context.Context, kind string, states []State, now time.Time, sel selector) (record, error) {
 	s := w.s
 	cond, args := s.claimable(kind, states, now, sel)
+	from := "SELECT " + s.cols + " FROM " + s.table + " WHERE " + cond
 	lock := ""
 	if s.postgres {
 		lock = " FOR UPDATE SKIP LOCKED"
 	}
 	noWork := errs.Errorf("%w: %s", ErrNoWork, kind)
 	if sel.match == nil {
-		return s.one(ctx, w.tx, noWork, "SELECT "+s.cols+" FROM "+s.table+" WHERE "+cond+" ORDER BY id LIMIT 1"+lock, args...)
+		query, args := from+" AND id > ?", append(args, sel.after)
+		if len(sel.subjects) != 0 {
+			query += " AND subject IN (" + placeholders(len(sel.subjects)) + ")"
+			for _, sub := range sel.subjects {
+				args = append(args, sub)
+			}
+		}
+		return s.one(ctx, w.tx, noWork, query+" ORDER BY id LIMIT 1"+lock, args...)
 	}
 	// Read candidates without locking them, and lock only the one that
 	// matches, checking again that it is still claimable.
-	after := ""
+	after := sel.after
 	for examined := 0; examined < sel.scan; {
 		limit := min(sel.scan-examined, 50)
-		rows, err := s.many(ctx, w.tx, "SELECT "+s.cols+" FROM "+s.table+" WHERE "+cond+" AND id > ? ORDER BY id LIMIT ?",
-			append(slices.Clip(args), after, limit)...)
+		query, qargs := from+" AND id > ? ORDER BY id LIMIT ?", append(slices.Clip(args), after, limit)
+		if len(sel.subjects) != 0 {
+			query, qargs = s.heads(cond, args, sel.subjects, after, limit)
+		}
+		rows, err := s.many(ctx, w.tx, query, qargs...)
 		if err != nil {
 			return record{}, err
 		}
@@ -462,8 +492,7 @@ func (w *sqlTx) next(ctx context.Context, kind string, states []State, now time.
 				}
 				continue
 			}
-			locked, err := s.one(ctx, w.tx, noWork, "SELECT "+s.cols+" FROM "+s.table+" WHERE "+cond+" AND id = ?"+lock,
-				append(slices.Clip(args), r.ID)...)
+			locked, err := s.one(ctx, w.tx, noWork, from+" AND id = ?"+lock, append(slices.Clip(args), r.ID)...)
 			if errors.Is(err, ErrNoWork) {
 				continue // claimed or locked by another transaction meanwhile
 			}

@@ -359,7 +359,9 @@ p, err := commands.ClaimNextWith(ctx, tide.Claim[Command]{
 `(kind, state, id)` index. Prefer them. `Match` is for checks the database
 cannot make, such as comparing version strings. With `Match`, tide reads
 candidates in ID order without locking them, and locks only the first one
-that matches, checking again that it is still claimable. A candidate that
+that matches, checking again that it is still claimable. It reads the
+candidates of each subject on their own and merges them, so an executor's
+poll does not walk what is queued for others. A candidate that
 another claim locked or took is skipped. After `Scan` candidates without a
 match, the claim returns a `*ScanError`, which matches `ErrNoWork`, so keep
 `Match` a refinement that rarely says no. When it can say no to many
@@ -559,6 +561,8 @@ transition rolls back.
 - a unique index on `(kind, idempotency_key)`;
 - indexes on `(kind, state, id)` and `(kind, subject, id)`, for listing and
   claiming;
+- a partial index on `(kind, subject, id)` of unfinished processes, for
+  claims with `Filter.Subjects` and `Filter.Match`;
 - a partial index on `(kind, lease_owner, id)` of held processes, for
   `Query.LeaseOwner`;
 - on PostgreSQL, a partial GIN index (`jsonb_path_ops`) on `labels` of

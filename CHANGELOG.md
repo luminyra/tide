@@ -6,6 +6,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- `ClaimNextWith` with `Filter.Subjects` and `Filter.Match` reads the candidates of each subject on their own and merges them, instead of walking the backlog of every other subject. `Schema` creates one more index, `<table>_open`; on an existing table, run `Schema` again to add it.
+
 ### Removed
 
 - **Breaking:** `WithTx`. `SQLStore` joins only the transaction of its `cask.DB`, so observers and the outbox wake always run after the commit. Replace `tide.WithTx(ctx, tx)` with `db.Tx(ctx, func(ctx context.Context) error { ... })` on the `cask.DB` given to `NewSQLStore`.
