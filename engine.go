@@ -112,9 +112,6 @@ func Register[T any](e *Engine, spec Spec[T]) (*Kind[T], error) {
 		return nil, err
 	}
 	k := &Kind[T]{e: e, s: c, onEntry: spec.OnEntry, deadlineFor: spec.DeadlineFor}
-	if f := spec.OnEnter; f != nil {
-		k.onEntry = func(ctx context.Context, e Entry[T]) ([]dove.Message, error) { return f(ctx, e.Process) }
-	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.kinds[c.kind] != nil {

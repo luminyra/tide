@@ -82,10 +82,6 @@ func TestCompileRejects(t *testing.T) {
 		},
 		"zero timeout":         func(s *Spec[item]) { s.Timeouts = map[State]time.Duration{"waiting": 0} },
 		"no attempt on signal": func(s *Spec[item]) { s.Events[4].NoAttempt = true },
-		"both hooks": func(s *Spec[item]) {
-			s.OnEnter = func(context.Context, Process[item]) ([]dove.Message, error) { return nil, nil }
-			s.OnEntry = func(context.Context, Entry[item]) ([]dove.Message, error) { return nil, nil }
-		},
 	}
 	for name, mutate := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -272,7 +268,8 @@ func TestMemoryTransactions(t *testing.T) {
 	s := validSpec()
 	var seen int
 	var k *Kind[item]
-	s.OnEnter = func(ctx context.Context, p Process[item]) ([]dove.Message, error) {
+	s.OnEntry = func(ctx context.Context, e Entry[item]) ([]dove.Message, error) {
+		p := e.Process
 		if p.Data.Name == "panic" {
 			panic("hook")
 		}

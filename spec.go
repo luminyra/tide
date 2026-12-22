@@ -123,12 +123,6 @@ type Spec[T any] struct {
 	// free of external effects: it may run again when the transaction is
 	// retried.
 	OnEntry func(ctx context.Context, e Entry[T]) ([]dove.Message, error)
-	// OnEnter is OnEntry with the new process only. Set at most one of
-	// them.
-	//
-	// Deprecated: use OnEntry, which also gets the previous state and
-	// lease.
-	OnEnter func(ctx context.Context, p Process[T]) ([]dove.Message, error)
 }
 
 // CancelEvent is the name of the event that [Kind.Cancel] applies.
@@ -169,9 +163,6 @@ func compile[T any](s Spec[T]) (*spec, error) {
 	}
 	if s.Kind == "" {
 		return nil, invalid("spec has no kind")
-	}
-	if s.OnEnter != nil && s.OnEntry != nil {
-		return nil, invalid("kind %q: both OnEnter and OnEntry set", s.Kind)
 	}
 	fail := func(format string, args ...any) error {
 		return invalid("kind %q: "+format, append([]any{s.Kind}, args...)...)

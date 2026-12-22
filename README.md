@@ -194,8 +194,7 @@ out of a leased state cleared the lease, such as the one to interrupt when
 a running process is canceled. The hook can write your own rows through
 the context and return messages to stage. If it returns an error, the
 transition rolls back. Keep it fast and free of external effects, because
-a retried transaction runs it again. `Spec.OnEnter`, which receives only
-the process, still works but is deprecated; set one of the two.
+a retried transaction runs it again.
 
 ## Guarantees
 

@@ -905,7 +905,8 @@ func testHooks(t *testing.T, e *env) {
 	fail := false
 	spec := ApprovalSpec()
 	spec.Kind = "hooked"
-	spec.OnEnter = func(ctx context.Context, p tide.Process[Approval]) ([]dove.Message, error) {
+	spec.OnEntry = func(ctx context.Context, en tide.Entry[Approval]) ([]dove.Message, error) {
+		p := en.Process
 		mu.Lock()
 		defer mu.Unlock()
 		if fail {
