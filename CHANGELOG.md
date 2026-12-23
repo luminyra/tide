@@ -6,6 +6,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-23
+
+Released as `v0.5.0`.
+
 ### Added
 
 - `SQLStore.CreateTables` creates the tables and indexes that do not exist, in the transaction in its context if there is one, for programs that do not add `Schema` to their migrations.
@@ -13,7 +17,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 
 - `SQLStore` reads rows with cask's `Get` and `List`, so cask's hooks, such as the tracing of obs/otelcask, see the statements, and `Get`, `ByKey` and `List` outside a transaction follow `cask.DB.OnReplica`.
-- Requires the cask release after v0.7.0, for `cask.Time`.
+- Requires cask v0.8.0, for `cask.Time`.
 - `ClaimNextWith` with `Filter.Subjects` and `Filter.Match` reads the candidates of each subject on their own and merges them, instead of walking the backlog of every other subject. `Schema` creates one more index, `<table>_open`; on an existing table, run `Schema` again to add it.
 
 ### Removed

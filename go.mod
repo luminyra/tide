@@ -3,7 +3,7 @@ module github.com/luminyra/tide
 go 1.27
 
 require (
-	github.com/luminyra/cask v0.6.0
+	github.com/luminyra/cask v0.8.0
 	github.com/luminyra/dove v0.5.0
 	github.com/luminyra/errs v0.2.0
 	github.com/luminyra/tick v0.3.0

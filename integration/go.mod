@@ -6,7 +6,7 @@ replace github.com/luminyra/tide => ../
 
 require (
 	github.com/jackc/pgx/v5 v5.13.0
-	github.com/luminyra/cask v0.6.0
+	github.com/luminyra/cask v0.8.0
 	github.com/luminyra/dove v0.5.0
 	github.com/luminyra/dove/outbox v0.4.0
 	github.com/luminyra/tide v0.0.0-00010101000000-000000000000
