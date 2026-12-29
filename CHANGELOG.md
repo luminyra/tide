@@ -6,6 +6,14 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-29
+
+Released as `v0.5.1`.
+
+### Dependencies
+
+- [`tide`](https://github.com/luminyra/tide/compare/v0.5.0...v0.5.1) updates its Go module dependencies, including `cask v0.8.1`, `dove v0.6.0`, `tick v0.4.0`.
+
 ## [0.5.0] - 2026-12-23
 
 Released as `v0.5.0`.
