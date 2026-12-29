@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"cmp"
 	"context"
-	"maps"
 	"slices"
 	"sync"
 	"time"
@@ -19,6 +18,7 @@ import (
 // Messages.
 type MemoryStore struct {
 	mu       sync.Mutex // held by the running transaction
+	index    memoryIndex
 	rows     map[string]record
 	keys     map[[2]string]string
 	messages []dove.Message
@@ -26,7 +26,7 @@ type MemoryStore struct {
 
 // NewMemoryStore returns an empty store.
 func NewMemoryStore() *MemoryStore {
-	return &MemoryStore{rows: map[string]record{}, keys: map[[2]string]string{}}
+	return &MemoryStore{index: memoryIndex{}, rows: map[string]record{}, keys: map[[2]string]string{}}
 }
 
 // Messages returns the messages staged by committed transitions, in order.
@@ -39,7 +39,8 @@ func (m *MemoryStore) Messages() []dove.Message {
 type memoryTxKey struct{ m *MemoryStore }
 
 type memoryTx struct {
-	m        *MemoryStore
+	undo     []func()
+	index    memoryIndex
 	rows     map[string]record
 	keys     map[[2]string]string
 	messages []dove.Message
@@ -53,7 +54,7 @@ func (m *MemoryStore) tx(ctx context.Context, fn func(context.Context, writer) e
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	tx := &memoryTx{m: m}
+	tx := &memoryTx{}
 	if err := m.run(ctx, tx, fn); err != nil {
 		return err
 	}
@@ -67,12 +68,19 @@ func (m *MemoryStore) tx(ctx context.Context, fn func(context.Context, writer) e
 func (m *MemoryStore) run(ctx context.Context, tx *memoryTx, fn func(context.Context, writer) error) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	tx.rows, tx.keys = maps.Clone(m.rows), maps.Clone(m.keys)
+	// The lock excludes other readers. Keep only the inverse of each write
+	// and unwind in reverse order on errors, panics and Goexit.
+	tx.rows, tx.keys, tx.index = m.rows, m.keys, m.index
+	defer func() {
+		for i := len(tx.undo) - 1; i >= 0; i-- {
+			tx.undo[i]()
+		}
+	}()
 	if err := fn(context.WithValue(ctx, memoryTxKey{m}, tx), tx); err != nil {
 		return err
 	}
-	m.rows, m.keys = tx.rows, tx.keys
 	m.messages = append(m.messages, tx.messages...)
+	tx.undo = nil
 	return nil
 }
 
@@ -115,17 +123,25 @@ func (m *MemoryStore) byKey(ctx context.Context, kind, key string) (r record, er
 
 func (m *MemoryStore) list(ctx context.Context, kind string, q Query, after string, limit int) (out []record, err error) {
 	m.view(ctx, func(rows map[string]record, _ map[[2]string]string) {
-		for _, r := range rows {
-			if r.Kind == kind && r.ID > after && (len(q.States) == 0 || slices.Contains(q.States, r.State)) &&
-				(q.Subject == "" || r.Subject == q.Subject) && (q.LeaseOwner == "" || r.LeaseOwner == q.LeaseOwner) {
+		k := indexKey{kind: kind, owner: q.LeaseOwner}
+		if len(q.States) == 1 {
+			k.state = q.States[0]
+			if k.owner == "" && q.Subject != "" && k.state != "" {
+				k.subject, k.bySubject = q.Subject, true
+			}
+		}
+		for _, id := range m.index.page(k, after) {
+			if len(out) >= limit {
+				break
+			}
+			r := rows[id]
+			if (len(q.States) == 0 || slices.Contains(q.States, r.State)) &&
+				(q.Subject == "" || r.Subject == q.Subject) &&
+				(q.LeaseExpiresBy.IsZero() || !r.LeaseExpires.IsZero() && !r.LeaseExpires.After(q.LeaseExpiresBy)) {
 				out = append(out, clone(r))
 			}
 		}
 	})
-	slices.SortFunc(out, func(a, b record) int { return cmp.Compare(a.ID, b.ID) })
-	if len(out) > limit {
-		out = out[:limit]
-	}
 	return out, nil
 }
 
@@ -174,32 +190,46 @@ func (tx *memoryTx) insert(ctx context.Context, r record) (record, bool, error) 
 	if _, ok := tx.rows[r.ID]; ok {
 		return record{}, false, invalid("process ID %s already exists", r.ID)
 	}
-	tx.rows[r.ID] = clone(r)
-	tx.keys[[2]string{r.Kind, r.Key}] = r.ID
+	id, key := r.ID, [2]string{r.Kind, r.Key}
+	tx.undo = append(tx.undo, func() {
+		tx.index.change(tx.rows[id], record{})
+		delete(tx.rows, id)
+		delete(tx.keys, key)
+	})
+	tx.index.change(record{}, r)
+	tx.rows[id] = clone(r)
+	tx.keys[key] = id
 	return r, true, nil
 }
 
 // update needs no version check: transactions run one at a time.
 func (tx *memoryTx) update(ctx context.Context, r record, _ int64) error {
+	old := tx.rows[r.ID]
+	tx.undo = append(tx.undo, func() {
+		tx.index.change(tx.rows[old.ID], old)
+		tx.rows[old.ID] = old
+	})
+	tx.index.change(old, r)
 	tx.rows[r.ID] = clone(r)
 	return nil
 }
 
 func (tx *memoryTx) next(ctx context.Context, kind string, states []State, now time.Time, sel selector) (record, error) {
-	var found []record
-	for _, r := range tx.rows {
-		if r.Kind == kind && slices.Contains(states, r.State) && !r.lease().Held(now) && sel.admits(r, now) {
-			found = append(found, r)
+	var scanned int
+	var last string
+	for id := range tx.index.candidates(kind, states, sel) {
+		r := tx.rows[id]
+		if !slices.Contains(states, r.State) || r.lease().Held(now) || !sel.admits(r, now) {
+			continue
 		}
-	}
-	slices.SortFunc(found, func(a, b record) int { return cmp.Compare(a.ID, b.ID) })
-	for i, r := range found {
 		if sel.match == nil {
 			return clone(r), nil
 		}
-		if i == sel.scan {
-			return record{}, &ScanError{After: found[i-1].ID, err: errs.Errorf("%w: %s", ErrNoWork, kind)}
+		if scanned == sel.scan {
+			return record{}, &ScanError{After: last, err: errs.Errorf("%w: %s", ErrNoWork, kind)}
 		}
+		scanned++
+		last = id
 		ok, err := sel.match(r)
 		if err != nil {
 			return record{}, err

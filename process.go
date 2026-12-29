@@ -153,11 +153,20 @@ type Query struct {
 	// lease that owner holds or held last without anyone taking it over:
 	// the lease may have expired, but the sweeper has not acted on it yet.
 	LeaseOwner string
+	// LeaseExpiresBy selects leases expiring at or before this time.
+	// Zero disables the filter.
+	LeaseExpiresBy time.Time
 	// After is the cursor of the page to return, Page.Next of the previous
 	// one. Empty starts at the first page.
 	After string
 	// Limit caps the page size. Zero means 50; at most 1000.
 	Limit int
+}
+
+// WithLeaseExpiresBy returns a copy of q with the lease expiry filter set.
+func (q Query) WithLeaseExpiresBy(at time.Time) Query {
+	q.LeaseExpiresBy = at
+	return q
 }
 
 // Page is one page of processes, oldest first. Next is empty on the last page.

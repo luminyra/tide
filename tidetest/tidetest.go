@@ -1175,6 +1175,15 @@ func testLeaseContinues(t *testing.T, e *env) {
 	if err != nil || len(page.Items) != 1 || page.Items[0].ID != x.ID {
 		t.Fatalf("w1 holds %+v, %v", page.Items, err)
 	}
+	q := tide.Query{LeaseOwner: "w1"}
+	page, err = e.commands.List(ctx, q.WithLeaseExpiresBy(again.Lease.Expires.Add(-time.Microsecond)))
+	if err != nil || len(page.Items) != 0 {
+		t.Fatalf("lease not yet due: %+v, %v", page.Items, err)
+	}
+	page, err = e.commands.List(ctx, q.WithLeaseExpiresBy(again.Lease.Expires))
+	if err != nil || len(page.Items) != 1 || page.Items[0].ID != x.ID {
+		t.Fatalf("lease due: %+v, %v", page.Items, err)
+	}
 	// The acknowledgement continues the lease as an attempt.
 	r, err := claim("ack", "w1", tide.Change[Command]{Lease: again.Lease, Progress: "started"})
 	if err != nil || r.State != "running" || r.Attempts != 1 || r.Lease.Generation != 1 || string(r.Progress) != `"started"` {

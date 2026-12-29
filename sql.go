@@ -221,8 +221,12 @@ func (s *SQLStore) list(ctx context.Context, kind string, q Query, after string,
 	if q.LeaseOwner != "" {
 		query += " AND lease_owner = @owner"
 	}
+	if !q.LeaseExpiresBy.IsZero() {
+		query += " AND lease_expires <= @expires"
+	}
 	return s.many(ctx, query+" ORDER BY id LIMIT @limit", cask.Args{
-		"kind": kind, "after": after, "states": q.States, "subject": q.Subject, "owner": q.LeaseOwner, "limit": limit,
+		"expires": cask.Time{Time: q.LeaseExpiresBy},
+		"kind":    kind, "after": after, "states": q.States, "subject": q.Subject, "owner": q.LeaseOwner, "limit": limit,
 	})
 }
 
