@@ -72,8 +72,8 @@ func (m *MemoryStore) run(ctx context.Context, tx *memoryTx, fn func(context.Con
 	// and unwind in reverse order on errors, panics and Goexit.
 	tx.rows, tx.keys, tx.index = m.rows, m.keys, m.index
 	defer func() {
-		for i := len(tx.undo) - 1; i >= 0; i-- {
-			tx.undo[i]()
+		for _, undo := range slices.Backward(tx.undo) {
+			undo()
 		}
 	}()
 	if err := fn(context.WithValue(ctx, memoryTxKey{m}, tx), tx); err != nil {
