@@ -6,6 +6,18 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-29
+
+Released as `v0.6.0`.
+
+### Added
+
+- Filter task leases by expiry with Query.WithLeaseExpiresBy.
+
+### Changed
+
+- Index in-memory task queries and journal transaction changes to avoid full snapshots.
+
 ## [0.5.1] - 2026-12-29
 
 Released as `v0.5.1`.
